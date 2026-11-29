@@ -38,54 +38,11 @@
 }
 
 body {
-  position: relative;
-  background: linear-gradient(180deg, #ffffff 0%, #f8fbff 100%);
+  background: var(--canvas-bg);
   color: var(--text-white);
   font-family: var(--font-main);
   line-height: 1.4;
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
-}
-
-body::before,
-body::after {
-  content: "";
-  position: fixed;
-  inset: auto;
-  pointer-events: none;
-  filter: blur(80px);
-  opacity: 0.8;
-  z-index: 0;
-  animation: floatGlow 16s ease-in-out infinite alternate;
-}
-
-body::before {
-  width: 560px;
-  height: 560px;
-  left: -120px;
-  top: 20px;
-  background: rgba(96, 165, 250, 0.18);
-}
-
-body::after {
-  width: 620px;
-  height: 620px;
-  right: -120px;
-  bottom: -40px;
-  background: rgba(168, 85, 247, 0.12);
-  animation-delay: 2s;
-}
-
-@keyframes floatGlow {
-  0% {
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  50% {
-    transform: translate3d(30px, 18px, 0) scale(1.08);
-  }
-  100% {
-    transform: translate3d(-18px, 24px, 0) scale(0.96);
-  }
 }
 
 /* =====================================================================

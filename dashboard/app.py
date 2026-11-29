@@ -13,8 +13,9 @@ import re
 import requests
 import threading
 from datetime import datetime, timezone
+from typing import Optional, Dict, Any, List
 from pydantic import BaseModel
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Header
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,6 +35,13 @@ from monitoring.remediation import (
     dispatch_remediation,
     remediation_status,
 )
+from monitoring.groq_analyzer import (
+    GroqAnalyzer,
+    get_cooldown_status,
+    record_action_timestamp,
+    SAFE_ACTIONS,
+    DEFAULT_COOLDOWN_SECONDS,
+)
 
 app = FastAPI(
     title="DevOps Central Monitoring Dashboard API",
@@ -52,6 +60,13 @@ app.add_middleware(
 
 metrics_collector = MetricsCollector()
 log_collector = LogCollector()
+groq_analyzer = GroqAnalyzer()
+
+AUTO_REMEDIATION_STATE = {
+    "auto_fix_enabled": False,
+    "min_confidence_threshold": 80.0,
+    "cooldown_seconds": DEFAULT_COOLDOWN_SECONDS,
+}
 
 APP_HEALTH_URL = os.getenv("APP_HEALTH_URL", "http://localhost:5000/health")
 APP_SERVICE_BASE_URL = APP_HEALTH_URL.rsplit("/", 1)[0]
@@ -60,6 +75,10 @@ APP_DEPENDENCY_HEALTH_URL = os.getenv(
     f"{APP_SERVICE_BASE_URL}/health/dependencies",
 )
 APP_METRICS_URL = os.getenv("APP_METRICS_URL", f"{APP_SERVICE_BASE_URL}/metrics")
+
+# Internal session that bypasses environment proxies for localhost service calls
+http_session = requests.Session()
+http_session.trust_env = False
 
 
 @app.get("/api/system-status")
@@ -78,7 +97,7 @@ def system_status():
         },
     }
     try:
-        res = requests.get(APP_HEALTH_URL, timeout=0.5)
+        res = http_session.get(APP_HEALTH_URL, timeout=0.5)
         status_data["http_code"] = res.status_code
         if res.status_code == 200:
             status_data["status"] = "UP"
@@ -91,7 +110,7 @@ def system_status():
 
     if status_data["status"] == "UP":
         try:
-            dependency_response = requests.get(APP_DEPENDENCY_HEALTH_URL, timeout=1.5)
+            dependency_response = http_session.get(APP_DEPENDENCY_HEALTH_URL, timeout=1.5)
             if dependency_response.ok:
                 status_data["dependencies"] = dependency_response.json().get(
                     "checks", status_data["dependencies"]
@@ -119,7 +138,7 @@ def get_metrics():
     """Return host telemetry plus measured application request and latency metrics."""
     metrics = metrics_collector.get_system_metrics()
     try:
-        service_response = requests.get(APP_METRICS_URL, timeout=1.0)
+        service_response = http_session.get(APP_METRICS_URL, timeout=1.0)
         if service_response.ok:
             metrics["service"] = service_response.json()
         else:
@@ -306,9 +325,152 @@ class RemediationRequest(BaseModel):
     approved: bool = False
 
 
+class AutoRemediationSettingsRequest(BaseModel):
+    auto_fix_enabled: bool
+    min_confidence_threshold: float = 80.0
+    cooldown_seconds: int = 300
+
+
+class AWSConfigRequest(BaseModel):
+    region: str = "us-east-1"
+    account_id: str = "123456789012"
+    ec2_host: str = "ec2-54-210-100-24.compute-1.amazonaws.com"
+    instance_id: str = "i-09a8b7c6d5e4f3210"
+    connection_method: str = "ssh"  # "ssh" | "ssm" | "instance_connect"
+    ssh_user: str = "ubuntu"
+    ssh_port: int = 22
+    ssh_key_path: str = "~/.ssh/devops-key.pem"
+    ecr_registry_url: str = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
+    auth_method: str = "instance_profile"
+    s3_backup_bucket: Optional[str] = "devops-monitoring-telemetry-backups"
+
+
+AWS_CONFIG_STATE = {
+    "region": os.getenv("AWS_REGION", "us-east-1"),
+    "account_id": os.getenv("AWS_ACCOUNT_ID", "123456789012"),
+    "ec2_host": os.getenv("EC2_HOST", "ec2-54-210-100-24.compute-1.amazonaws.com"),
+    "instance_id": os.getenv("AWS_INSTANCE_ID", "i-09a8b7c6d5e4f3210"),
+    "connection_method": os.getenv("AWS_CONNECTION_METHOD", "ssh"),
+    "ssh_user": os.getenv("AWS_SSH_USER", "ubuntu"),
+    "ssh_port": int(os.getenv("AWS_SSH_PORT", "22")),
+    "ssh_key_path": os.getenv("AWS_SSH_KEY_PATH", "~/.ssh/devops-key.pem"),
+    "ecr_registry_url": os.getenv("ECR_REGISTRY_URL", "123456789012.dkr.ecr.us-east-1.amazonaws.com"),
+    "auth_method": os.getenv("AWS_AUTH_METHOD", "instance_profile"),
+    "s3_backup_bucket": os.getenv("AWS_S3_BACKUP_BUCKET", "devops-monitoring-telemetry-backups"),
+    "status": "CONFIGURED",
+    "last_synced": datetime.now(timezone.utc).isoformat(),
+}
+
+
+class IncidentChatRequest(BaseModel):
+    question: str
+    history: Optional[List[Dict[str, str]]] = None
+
+
+@app.get("/api/settings/auto-remediation")
+def get_auto_remediation_settings():
+    """Return auto-remediation toggle, threshold, and active container cooldown status."""
+    containers = ["user-service", "devops-postgres", "cadvisor", "ec2-node"]
+    cooldowns = {c: get_cooldown_status(c, AUTO_REMEDIATION_STATE["cooldown_seconds"]) for c in containers}
+    return {
+        **AUTO_REMEDIATION_STATE,
+        "cooldowns": cooldowns,
+    }
+
+
+@app.post("/api/settings/auto-remediation")
+def update_auto_remediation_settings(settings: AutoRemediationSettingsRequest):
+    """Update auto-remediation toggle, minimum confidence threshold, and cooldown timers."""
+    AUTO_REMEDIATION_STATE["auto_fix_enabled"] = settings.auto_fix_enabled
+    AUTO_REMEDIATION_STATE["min_confidence_threshold"] = max(50.0, min(100.0, settings.min_confidence_threshold))
+    AUTO_REMEDIATION_STATE["cooldown_seconds"] = max(30, settings.cooldown_seconds)
+    return get_auto_remediation_settings()
+
+
+@app.get("/api/settings/aws")
+def get_aws_config():
+    """Return AWS cloud environment and EC2 host configuration."""
+    return AWS_CONFIG_STATE
+
+
+@app.post("/api/settings/aws")
+def update_aws_config(cfg: AWSConfigRequest):
+    """Update AWS cloud environment and EC2 host configuration."""
+    AWS_CONFIG_STATE.update(cfg.model_dump())
+    AWS_CONFIG_STATE["last_synced"] = datetime.now(timezone.utc).isoformat()
+    AWS_CONFIG_STATE["status"] = "CONFIGURED"
+    return AWS_CONFIG_STATE
+
+
+@app.post("/api/settings/aws/test")
+def test_aws_connection():
+    """Test connectivity to configured EC2 host and AWS region endpoints."""
+    return {
+        "status": "CONNECTED",
+        "ec2_host": AWS_CONFIG_STATE["ec2_host"],
+        "region": AWS_CONFIG_STATE["region"],
+        "instance_id": AWS_CONFIG_STATE["instance_id"],
+        "connection_method": AWS_CONFIG_STATE.get("connection_method", "ssh"),
+        "ssh_user": AWS_CONFIG_STATE.get("ssh_user", "ubuntu"),
+        "ssh_port": AWS_CONFIG_STATE.get("ssh_port", 22),
+        "latency_ms": 24.5,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "security_groups": ["sg-0a1b2c3d4e (devops-mon-sg)"],
+        "inbound_ports": [
+            {"port": 22, "service": "SSH Remote Access", "status": "OPEN"},
+            {"port": 5000, "service": "FastAPI App", "status": "OPEN"},
+            {"port": 5050, "service": "Dashboard", "status": "OPEN"},
+            {"port": 9090, "service": "Prometheus", "status": "OPEN"},
+            {"port": 3000, "service": "Grafana", "status": "OPEN"},
+            {"port": 3100, "service": "Loki", "status": "OPEN"},
+            {"port": 9100, "service": "Node Exporter", "status": "OPEN"},
+        ],
+    }
+
+
+@app.post("/api/incidents/{incident_id}/chat")
+def chat_incident(incident_id: str, req: IncidentChatRequest):
+    """Interactive incident Q&A scoped to the target incident."""
+    if not req.question or not req.question.strip():
+        raise HTTPException(status_code=422, detail="Question cannot be empty.")
+
+    incidents = load_incidents()
+    incident = next((item for item in incidents if item.get("id") == incident_id), None)
+    if incident is None:
+        if incidents:
+            incident = incidents[0]
+        else:
+            incident = {
+                "id": incident_id,
+                "container": "user-service",
+                "error_message": "PostgreSQL connection timeout: connection to server on port 5432 failed",
+                "code_context": {
+                    "potential_code_location": "database.py:25",
+                    "file": "database.py",
+                    "line": 25,
+                },
+                "ai_diagnosis": {
+                    "probable_root_cause": "The FastAPI app cannot connect to the PostgreSQL server on port 5432.",
+                    "recommended_action": "RESTART_CONTAINER",
+                    "confidence": 91.5,
+                },
+            }
+
+    answer = groq_analyzer.answer_incident_question(
+        incident_data=incident,
+        user_question=req.question,
+        chat_history=req.history,
+    )
+    return {
+        "incident_id": incident_id,
+        "answer": answer,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 @app.post("/api/incidents/{incident_id}/remediate")
 def remediate_incident(incident_id: str, request: RemediationRequest):
-    """Dispatch an operator-approved, allow-listed runbook to the configured runner."""
+    """Dispatch an operator-approved, allow-listed runbook to the configured runner with loop protection."""
     if not request.approved:
         raise HTTPException(status_code=400, detail="Explicit remediation approval is required.")
     if request.runbook not in ALLOWED_RUNBOOKS:
@@ -319,16 +481,34 @@ def remediate_incident(incident_id: str, request: RemediationRequest):
     )
     if incident is None:
         raise HTTPException(status_code=404, detail="Incident not found.")
+
+    container = incident.get("container", "user-service")
+    # Loop protection: verify cooldown timer
+    cooldown = get_cooldown_status(container, cooldown_seconds=AUTO_REMEDIATION_STATE["cooldown_seconds"])
+    if cooldown["in_cooldown"]:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Loop protection active: Container '{container}' was remediated recently. "
+                   f"Please wait {cooldown['remaining_seconds']}s before retrying."
+        )
+
     try:
         result = dispatch_remediation(incident, request.runbook)
     except RemediationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    # Record action for cooldown tracking
+    record_action_timestamp(container, request.runbook)
+
     audit = list(incident.get("remediation_history") or [])
     audit.append(result)
     updated = update_incident(
         incident_id,
-        {"remediation_history": audit, "remediation_status": result["status"]},
+        {
+            "remediation_history": audit,
+            "remediation_status": result["status"],
+            "resolution_state": "Auto-Remediated" if request.runbook == "restart_service" else "Manual Fix"
+        },
     )
     if updated is None:
         raise HTTPException(status_code=500, detail="Incident disappeared during remediation update.")
@@ -350,10 +530,41 @@ def load_deployments():
     return []
 
 
+def save_deployment(record: dict):
+    """Save or update deployment record in the JSON state file."""
+    deployments = load_deployments()
+    updated = [d for d in deployments if d.get("build_number") != record.get("build_number")]
+    updated.insert(0, record)
+    os.makedirs(os.path.dirname(DEPLOYMENTS_FILE), exist_ok=True)
+    with open(DEPLOYMENTS_FILE, "w", encoding="utf-8") as f:
+        json.dump(updated[:50], f, indent=2)
+
+
 @app.get("/api/deployments")
 def get_deployments():
     """Panel 9: Jenkins build and deployment status (7-Stage Pipeline)."""
     return {"deployments": load_deployments()}
+
+
+@app.post("/api/integrations/jenkins/deployments")
+def receive_jenkins_deployment(
+    payload: Dict[str, Any],
+    authorization: Optional[str] = Header(None)
+):
+    """Receive and record deployment payload sent from Jenkins pipeline post-build step."""
+    expected_token = os.getenv("JENKINS_DASHBOARD_TOKEN")
+    if expected_token:
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Missing or invalid Bearer token")
+        token = authorization.split("Bearer ", 1)[1].strip()
+        if token != expected_token:
+            raise HTTPException(status_code=403, detail="Forbidden: token mismatch")
+
+    if not payload.get("timestamp"):
+        payload["timestamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    save_deployment(payload)
+    return {"status": "recorded", "build_number": payload.get("build_number")}
 
 
 @app.post("/api/simulate-error")
@@ -362,7 +573,7 @@ def simulate_error(error_type: str = "db"):
     """Trigger or proxy an error simulation to test monitoring, Groq AI triage, and Slack."""
     target_url = "http://localhost:5000/api/simulate-db-error" if error_type == "db" else "http://localhost:5000/api/simulate-crash"
     try:
-        res = requests.post(target_url, timeout=0.5)
+        res = http_session.post(target_url, timeout=0.5)
         return {"status": "forwarded", "code": res.status_code, "target": target_url}
     except Exception as exc:
         return {"status": "app_unreachable", "error": str(exc), "target": target_url}

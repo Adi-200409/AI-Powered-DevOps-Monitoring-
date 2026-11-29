@@ -125,12 +125,15 @@ def process_error_event(
     )
 
     print(f"[AI Analysis] Submitting to Groq LLM (Code location: {code_ctx['potential_code_location']})...")
+    recent_incidents = load_incidents()
     ai_diagnosis = groq.analyze_incident(
         error_message=incident.get("message", ""),
         sanitized_trace=code_ctx.get("sanitized_trace", ""),
         code_snippet=code_ctx.get("code_snippet", ""),
         potential_location=code_ctx.get("potential_code_location", ""),
-        container_name=incident.get("container", "user-service")
+        container_name=incident.get("container", "user-service"),
+        past_incidents=recent_incidents,
+        loki_logs=error_lines
     )
 
     record = {

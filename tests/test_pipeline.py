@@ -331,7 +331,7 @@ def test_dashboard_metrics_and_history_include_real_samples(tmp_path, monkeypatc
         MetricsCollector(history_path=str(tmp_path / "dashboard-metrics.json"), sample_interval_seconds=60),
     )
     monkeypatch.setattr(
-        dashboard_module.requests,
+        dashboard_module.http_session,
         "get",
         lambda *_args, **_kwargs: ApplicationMetricsResponse(),
     )
@@ -443,6 +443,24 @@ def test_dashboard_api_routes():
     res_deployments = get_deployments()
     assert "deployments" in res_deployments
     assert isinstance(res_deployments["deployments"], list)
+
+    # Jenkins Deployment Webhook Integration
+    from dashboard.app import receive_jenkins_deployment
+    fake_payload = {
+        "build_number": 999,
+        "job_name": "ai-devops-pipeline",
+        "branch": "main",
+        "commit": "abc1234",
+        "status": "SUCCESS",
+        "duration": "45s",
+        "stages": [{"name": "Checkout", "status": "SUCCESS"}]
+    }
+    webhook_res = receive_jenkins_deployment(fake_payload, authorization=None)
+    assert webhook_res["status"] == "recorded"
+    assert webhook_res["build_number"] == 999
+
+    updated_deps = get_deployments()
+    assert any(d.get("build_number") == 999 for d in updated_deps["deployments"])
 
     # Error simulation endpoint
     res_sim = simulate_error(error_type="db")

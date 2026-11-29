@@ -1,9 +1,27 @@
 version: '3.8'
 
+# ==============================================================================
+# SOFTWARE ARCHITECTURE: EC2-ONLY AI-POWERED DEVOPS MONITORING & REMEDIATION
+# Self-Hosted Open-Source Stack on AWS EC2 (No Paid AWS Managed Services)
+#
+# Topology:
+#   EC2 Instance 1 (App Server):
+#     - user-service (:5000)
+#     - devops-postgres (:5432 - Self-Hosted, $0 RDS)
+#     - cadvisor (:8080) & node-exporter (:9100) (Container & Host Metrics)
+#     - promtail (:9080) (Container Logs)
+#   EC2 Instance 2 (DevOps & Monitoring Server):
+#     - devops-monitor (Python Incident Analysis Service & Groq LPU API)
+#     - devops-dashboard (:5050 - Centralized Ops Hub / Grafana)
+#     - prometheus (:9090) & loki (:3100) (Self-Hosted Metrics & Logs, $0 CloudWatch)
+# ==============================================================================
+
 services:
-  # -------------------------------------------------------------
-  # 1. PostgreSQL Database
-  # -------------------------------------------------------------
+  # ---------------------------------------------------------------------------
+  # EC2 INSTANCE 1: Application Server Services (Docker Host)
+  # ---------------------------------------------------------------------------
+
+  # 1. Self-Hosted PostgreSQL Database (Replaces AWS RDS - $0 Managed Spend)
   postgres:
     image: postgres:16-alpine
     container_name: devops-postgres
@@ -24,9 +42,7 @@ services:
       timeout: 5s
       retries: 5
 
-  # -------------------------------------------------------------
-  # 2. Monitored Sample Application (FastAPI + Python)
-  # -------------------------------------------------------------
+  # 2. Monitored Microservice Application (FastAPI + Python)
   application:
     build:
       context: .
@@ -47,9 +63,47 @@ services:
     networks:
       - devops-network
 
-  # -------------------------------------------------------------
-  # 3. Python Monitoring Service (Log tailer + Groq + Slack)
-  # -------------------------------------------------------------
+  # 3. cAdvisor (Container Resource & Performance Metrics)
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: devops-cadvisor
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    networks:
+      - devops-network
+    profiles:
+      - full-telemetry
+
+  # 4. Node Exporter (Host & System Metrics)
+  node-exporter:
+    image: prom/node-exporter:v1.8.0
+    container_name: devops-node-exporter
+    restart: unless-stopped
+    ports:
+      - "9100:9100"
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+    networks:
+      - devops-network
+    profiles:
+      - full-telemetry
+
+  # ---------------------------------------------------------------------------
+  # EC2 INSTANCE 2: DevOps, Monitoring & Analysis Server
+  # ---------------------------------------------------------------------------
+
+  # 5. Python Incident Analysis Service (Log Tailer + Failure Detection + Groq API)
   monitoring:
     build:
       context: .
@@ -71,9 +125,7 @@ services:
     networks:
       - devops-network
 
-  # -------------------------------------------------------------
-  # 4. Centralized Web Monitoring Dashboard (FastAPI + React)
-  # -------------------------------------------------------------
+  # 6. Centralized Web Monitoring Dashboard & Ops Hub (FastAPI + React)
   dashboard:
     build:
       context: .
@@ -97,9 +149,43 @@ services:
     networks:
       - devops-network
 
+  # 7. Self-Hosted Prometheus (Replaces AWS CloudWatch Metrics - $0 Spend)
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: devops-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    networks:
+      - devops-network
+    profiles:
+      - full-telemetry
+
+  # 8. Self-Hosted Loki (Replaces AWS CloudWatch Logs - $0 Spend)
+  loki:
+    image: grafana/loki:3.0.0
+    container_name: devops-loki
+    restart: unless-stopped
+    ports:
+      - "3100:3100"
+    volumes:
+      - loki-data:/loki
+    command: -config.file=/etc/loki/local-config.yaml
+    networks:
+      - devops-network
+    profiles:
+      - full-telemetry
+
 volumes:
   postgres-data:
   shared-logs:
+  prometheus-data:
+  loki-data:
 
 networks:
   devops-network:

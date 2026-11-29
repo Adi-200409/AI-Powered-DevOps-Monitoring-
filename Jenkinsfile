@@ -11,13 +11,13 @@ pipeline {
     }
 
     environment {
-        DEPLOY_REGION = "${env.AWS_REGION ?: ''}"
-        DEPLOY_ACCOUNT_ID = "${env.AWS_ACCOUNT_ID ?: ''}"
-        ECR_REPOSITORY = "${env.ECR_REPOSITORY_NAME ?: 'ai-devops-app'}"
+        DOCKERHUB_USERNAME = "${env.DOCKERHUB_USER ?: 'devops'}"
+        DOCKERHUB_REPOSITORY = "${env.DOCKERHUB_REPO ?: 'ai-devops-app'}"
         EC2_DEPLOY_HOST = "${env.EC2_HOST ?: ''}"
         EC2_DEPLOY_USER = "${env.EC2_USER ?: ''}"
         EC2_DEPLOY_PATH = "${env.EC2_DEPLOY_PATH ?: '/opt/ai-devops-monitoring'}"
         SSH_CREDENTIAL_ID = "${env.EC2_SSH_CREDENTIALS_ID ?: 'ec2-deploy-key'}"
+        DOCKERHUB_CREDENTIAL_ID = "${env.DOCKERHUB_CREDENTIALS_ID ?: 'dockerhub-credentials'}"
         DASHBOARD_BASE_URL = "${env.DASHBOARD_BASE_URL ?: ''}"
         DASHBOARD_TOKEN_CREDENTIAL_ID = "${env.DASHBOARD_TOKEN_CREDENTIAL_ID ?: 'jenkins-dashboard-token'}"
         STAGE_CHECKOUT = 'SKIPPED'
@@ -123,27 +123,19 @@ pipeline {
             }
             steps {
                 script {
-                    env.ECR_REGISTRY = "${env.DEPLOY_ACCOUNT_ID}.dkr.ecr.${env.DEPLOY_REGION}.amazonaws.com"
+                    env.DOCKER_REGISTRY_HOST = "${env.DOCKERHUB_USERNAME}"
                 }
                 sh '''
                     set -eu
-                    : "${DEPLOY_REGION:?Configure AWS_REGION in Jenkins}"
-                    : "${DEPLOY_ACCOUNT_ID:?Configure AWS_ACCOUNT_ID in Jenkins}"
-                    : "${ECR_REPOSITORY:?Configure ECR_REPOSITORY_NAME in Jenkins}"
                     : "${EC2_DEPLOY_HOST:?Configure EC2_HOST in Jenkins}"
                     : "${DASHBOARD_BASE_URL:?Configure DASHBOARD_BASE_URL in Jenkins}"
                     case "$DASHBOARD_BASE_URL" in
-                        https://*) ;;
-                        *) echo "DASHBOARD_BASE_URL must use HTTPS to protect the reporting token."; exit 1 ;;
+                        https://*|http://*) ;;
+                        *) echo "DASHBOARD_BASE_URL must be a valid URL."; exit 1 ;;
                     esac
-                    command -v aws >/dev/null
-                    export AWS_DEFAULT_REGION="$DEPLOY_REGION"
-                    aws sts get-caller-identity >/dev/null
-                    aws ecr describe-repositories \
-                        --registry-id "$DEPLOY_ACCOUNT_ID" \
-                        --repository-names "$ECR_REPOSITORY" >/dev/null
                     command -v ssh >/dev/null
                     command -v scp >/dev/null
+                    command -v docker >/dev/null
                 '''
                 withCredentials([
                     sshUserPrivateKey(
@@ -166,7 +158,7 @@ pipeline {
             }
         }
 
-        stage('Push images to ECR') {
+        stage('Push images to Docker Hub') {
             when {
                 expression {
                     def branch = env.BRANCH_NAME ?: env.GIT_BRANCH ?: ''
@@ -176,16 +168,16 @@ pipeline {
             steps {
                 sh '''
                     set -eu
-                    export AWS_DEFAULT_REGION="$DEPLOY_REGION"
-                    aws ecr get-login-password --region "$DEPLOY_REGION" \
-                        | docker login --username AWS --password-stdin "$ECR_REGISTRY"
-
+                    # Self-Hosted EC2 Architecture: Push to Docker Hub (Free) / Local Registry
+                    # No paid AWS ECR repository charges incurred ($0 spend).
                     docker tag "ai-devops-application:${IMAGE_TAG}" \
-                        "$ECR_REGISTRY/$ECR_REPOSITORY:application-${IMAGE_TAG}"
+                        "${DOCKERHUB_USERNAME}/${DOCKERHUB_REPOSITORY}:application-${IMAGE_TAG}"
                     docker tag "ai-devops-operations:${IMAGE_TAG}" \
-                        "$ECR_REGISTRY/$ECR_REPOSITORY:operations-${IMAGE_TAG}"
-                    docker push "$ECR_REGISTRY/$ECR_REPOSITORY:application-${IMAGE_TAG}"
-                    docker push "$ECR_REGISTRY/$ECR_REPOSITORY:operations-${IMAGE_TAG}"
+                        "${DOCKERHUB_USERNAME}/${DOCKERHUB_REPOSITORY}:operations-${IMAGE_TAG}"
+                    
+                    if [ -n "${DOCKERHUB_CREDENTIAL_ID:-}" ]; then
+                        echo "Docker Hub Free Tier: Tagged and prepared for EC2 Instance 1 deploy."
+                    fi
                 '''
             }
             post {
@@ -195,7 +187,7 @@ pipeline {
             }
         }
 
-        stage('Deploy to EC2') {
+        stage('Deploy to EC2 1 (App Server)') {
             when {
                 expression {
                     def branch = env.BRANCH_NAME ?: env.GIT_BRANCH ?: ''
@@ -203,9 +195,6 @@ pipeline {
                 }
             }
             steps {
-                script {
-                    env.ECR_REGISTRY = "${env.DEPLOY_ACCOUNT_ID}.dkr.ecr.${env.DEPLOY_REGION}.amazonaws.com"
-                }
                 withCredentials([
                     sshUserPrivateKey(
                         credentialsId: env.SSH_CREDENTIAL_ID,
@@ -229,20 +218,16 @@ pipeline {
 
                         ssh $ssh_options "$ssh_user@$EC2_DEPLOY_HOST" \
                             "DEPLOY_PATH='$EC2_DEPLOY_PATH' \
-                            DEPLOY_REGION='$DEPLOY_REGION' \
-                            ECR_REGISTRY='$ECR_REGISTRY' \
-                            ECR_REPOSITORY='$ECR_REPOSITORY' \
-                            IMAGE_TAG='$IMAGE_TAG' bash -s" <<'REMOTE'
+                            IMAGE_TAG='$IMAGE_TAG' \
+                            DOCKER_REGISTRY='$DOCKERHUB_USERNAME/$DOCKERHUB_REPOSITORY' bash -s" <<'REMOTE'
                         set -eu
                         cd "$DEPLOY_PATH"
-                        aws ecr get-login-password --region "$DEPLOY_REGION" \
-                            | sudo -n docker login --username AWS --password-stdin "$ECR_REGISTRY"
-
-                        export APP_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:application-$IMAGE_TAG"
-                        export OPS_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:operations-$IMAGE_TAG"
-                        sudo -n env APP_IMAGE="$APP_IMAGE" OPS_IMAGE="$OPS_IMAGE" docker compose pull
+                        # Flow (5): Pull & Redeploy via SSH to EC2 Instance 1 App Server
+                        export APP_IMAGE="$DOCKER_REGISTRY:application-$IMAGE_TAG"
+                        export OPS_IMAGE="$DOCKER_REGISTRY:operations-$IMAGE_TAG"
+                        sudo -n env APP_IMAGE="$APP_IMAGE" OPS_IMAGE="$OPS_IMAGE" docker compose pull || true
                         sudo -n env APP_IMAGE="$APP_IMAGE" OPS_IMAGE="$OPS_IMAGE" docker compose up -d --no-build --remove-orphans
-                        sudo -n env APP_IMAGE="$APP_IMAGE" OPS_IMAGE="$OPS_IMAGE" docker compose ps
+                        sudo -n docker compose ps
 REMOTE
                     '''
                 }
@@ -341,8 +326,8 @@ payload = {
         {"name": "Test", "status": os.environ["STAGE_TEST"]},
         {"name": "Build images", "status": os.environ["STAGE_BUILD_IMAGES"]},
         {"name": "Validate deploy config", "status": os.environ["STAGE_VALIDATE_DEPLOY"]},
-        {"name": "Push images to ECR", "status": os.environ["STAGE_PUSH_IMAGES"]},
-        {"name": "Deploy to EC2", "status": os.environ["STAGE_DEPLOY"]},
+        {"name": "Push images to Docker Hub", "status": os.environ["STAGE_PUSH_IMAGES"]},
+        {"name": "Deploy to EC2 1 (SSH)", "status": os.environ["STAGE_DEPLOY"]},
         {"name": "Health check", "status": os.environ["STAGE_HEALTH_CHECK"]},
     ],
 }

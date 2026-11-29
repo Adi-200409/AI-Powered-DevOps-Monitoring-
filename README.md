@@ -13,33 +13,60 @@ An automated DevOps observability platform built with **React 18**, **FastAPI**,
 
 ## 1. System Architecture
 
-The system connects delivery, runtime, log monitoring, AI root-cause analysis, and notification across 5 distinct layers:
+### Software Architecture: EC2-Only AI-Powered DevOps Monitoring & Remediation
+*Self-Hosted Open-Source Stack on AWS EC2 (No Paid AWS Managed Services)*
 
 ```
-[Developer] ---> [GitHub] ---> [Jenkins CI/CD] ---> [AWS ECR]
-                                                        │
-                                          (Deploy Image)│
-                                                        ▼
-┌── AWS EC2 Instance / Docker Host ───────────────────────────────────────────┐
-│                                                                             │
-│   [FastAPI Application]  ──── writes logs ────> [logs/application.log]      │
-│            │                                           │                    │
-│   (PostgreSQL 16)                                      ▼                    │
-│                                              [Python Monitor Service]       │
-│                                                        │                    │
-│   [React 18 Dashboard]  <─── feeds status ── (Detect ERROR & CRITICAL)      │
-│   (FastAPI Backend)                                    │                    │
-│                                                        ▼                    │
-│                                             [Code Context Analyzer]         │
-│                                             (Traceback + Mask Secrets)      │
-│                                                        │                    │
-└────────────────────────────────────────────────────────┼────────────────────┘
-                                                         │
-                        ┌────────────────────────────────┴────────────────┐
-                        ▼                                                 ▼
-          [Groq API (Llama LLM)]                             [Slack Webhook]
-       (Root Cause + Remediations)                        (#devops-alerts Channel)
+┌── AWS Cloud (EC2 Only) ─────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                     │
+│  ┌── EC2 Instance 1: App Server ──────┐      ┌── Self-Hosted Prometheus & Loki ┐      ┌── EC2 Instance 2: DevOps ───┐│
+│  │ (Docker Host)                      │      │ (Metrics & Logs - $0 CW)        │      │ (Docker Compose)            ││
+│  │                                    │      │                                 │      │                             ││
+│  │  [Docker: Web App (user-service)]  │  (1) │  • Container Metrics (cAdvisor) │  (2) │  [Python Incident Analysis] ││
+│  │  [Docker: DB (devops-postgres)]    │─────>│  • Host Metrics (Node Exporter) │─────>│   (Prometheus Client, Groq) ││
+│  │  [cAdvisor & Node Exporter]        │ Send │  • Aggregated Container Logs    │ Query│                             ││
+│  │  [Promtail / Fluent Bit Logs]      │ Logs │  • Alert Rules & Thresholds     │ Logs │  [Jenkins CI/CD Pipeline]   ││
+│  └────────────────────────────────────┘      └─────────────────────────────────┘      │   (Docker Build, SSH Deploy)││
+│                    ▲                                                                  │                             ││
+│                    │                                                                  │  [Grafana Dashboard]        ││
+│                    │ (5) Pull & Redeploy via SSH                                      │   (Centralized Ops Hub)     ││
+│                    │                                                                  └──────────────┬──────────────┘│
+│                    │                                  ┌───────────────────────────────┐              │ (6) Store Logs│
+│                    └──────────────────────────────────┤ Docker Hub (Free) / Registry  │<─────────────┤  & Reports    │
+│                                                       │ & .env Secrets (No AWS ECR)   │ (4) Push     ▼               │
+│                                                       └───────────────────────────────┘     Image ┌─────────────────┐│
+│                                                                                                   │ Local Storage   ││
+│                                                                                                   │ on EC2 (Volumes ││
+│                                                                                                   │ & PostgreSQL)   ││
+│                                                                                                   └─────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────────────────────────────┬───────────────┘
+                                                                                                       │
+                         ┌─────────────────────────────────────────────────────────────┐               │ (7) View Dashboards
+                         │                                                             │               │     & Alerts
+                         ▼                                                             ▼               ▼
+        ┌───────────────────────────────────┐                         ┌─────────────────────────────────────────────────┐
+        │ External Groq AI Service          │                         │ Developers / Operations Team                    │
+        │ (Free Groq API - Llama 3.3 70B)   │                         │ • Centralized Web Ops Hub                       │
+        │ (3) Incident Payload & RCA Engine │                         │ • Real-time Slack Webhook Alerts (#devops)      │
+        └───────────────────────────────────┘                         └─────────────────────────────────────────────────┘
 ```
+
+#### Key Architectural Features:
+- ✔ **AWS EC2-Only Spend**: 100% self-hosted stack — $0 spend on AWS RDS, AWS ECR, and AWS CloudWatch.
+- ✔ **Real-time Docker & Host Monitoring**: Live container performance and host system telemetry via cAdvisor and Node Exporter.
+- ✔ **Self-Hosted Prometheus & Loki**: Centralized metrics collection, log streaming, and automated threshold alerts.
+- ✔ **AI-Powered Root Cause Analysis (Groq)**: Instant, sub-second error traceback diagnosis with credentials redaction.
+- ✔ **Jenkins CI/CD Auto-Remediation**: 7-stage automated pipeline pushing to Docker Hub Free and redeploying to EC2 Instance 1 via SSH.
+- ✔ **Centralized Grafana Dashboard**: Unified operational visibility across microservices, databases, logs, and incidents.
+
+#### Numbered Data & Execution Flows:
+1. **Flow (1) Send OS & Docker Logs / Metrics:** EC2 Instance 1 App Server ships live container metrics (cAdvisor) and application logs (Promtail) to Prometheus & Loki.
+2. **Flow (2) Query Logs & Metrics:** EC2 Instance 2 DevOps Server queries Prometheus & Loki for anomalous threshold triggers and error bursts.
+3. **Flow (3) Incident Payload & AI Diagnosis:** Python Incident Analysis extracts error context, masks credentials, and requests root cause and remediation from Groq LPU API.
+4. **Flow (4) Push Image:** Jenkins builds multi-stage containers and pushes versioned images to Docker Hub Free Tier / Local Registry.
+5. **Flow (5) Pull & Redeploy via SSH:** Jenkins triggers remote pull and zero-downtime service restart over SSH to EC2 Instance 1.
+6. **Flow (6) Store Logs & Reports:** Incident logs, historical metrics, and deployment records persist directly into EC2 Docker volumes and self-hosted PostgreSQL.
+7. **Flow (7) View Dashboards & Alerts:** Developers and DevOps engineers view unified dashboards and receive instant Slack notifications.
 
 ---
 
@@ -161,12 +188,13 @@ Defined in [`Jenkinsfile`](file:///d:/Projects/AI-Powered%20DevOps%20Monitoring/
 └──────────────┘     └─────────┘     └────────┘     └──────────────┘
                                                            │
 ┌──────────────┐     ┌─────────┐     ┌──────────────┐      │
-│ 7. Health    │ <── │ 6.Deploy│ <── │ 5.Push Image │ <────┘
-│    Check     │     │  (EC2)  │     │  (AWS ECR)   │
+│ 7. Health    │ <── │ 6.SSH   │ <── │ 5.Docker Hub │ <────┘
+│    Check     │     │  Deploy │     │  Push (Free) │
+│  (Port 5000) │     │ (EC2-1) │     │  ($0 AWS ECR)│
 └──────────────┘     └─────────┘     └──────────────┘
 ```
 
-A failed stage stops the pipeline immediately so only verified builds reach production.
+A failed stage stops the pipeline immediately so only verified builds reach production. Builds are deployed via SSH to EC2 Instance 1 (App Server) with zero downtime.
 
 ---
 

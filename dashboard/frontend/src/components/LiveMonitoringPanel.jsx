@@ -4,13 +4,21 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock3,
-  Cpu,
   Database,
-  HardDrive,
   Network,
-  Server,
-  Workflow
+  Server
 } from 'lucide-react';
+import {
+  ResponsiveContainer,
+  AreaChart,
+  Area,
+  XAxis,
+  YAxis,
+  Tooltip,
+  CartesianGrid,
+  ReferenceLine
+} from 'recharts';
+import StatusBadge from './common/StatusBadge';
 
 const RANGE_OPTIONS = [
   { label: '1 hour', seconds: 3600 },
@@ -48,63 +56,141 @@ function timeAgo(sampledAt, now) {
 
 function StateBadge({ state, children }) {
   const normalized = String(state || 'unknown').toLowerCase();
-  const statusClass = normalized === 'up' || normalized === 'healthy'
-    ? 'is-healthy'
-    : normalized === 'warning' || normalized === 'degraded'
-      ? 'is-warning'
-      : normalized === 'critical' || normalized === 'down'
-        ? 'is-critical'
-        : 'is-unknown';
-  return <span className={`ops-status-badge ${statusClass}`}><span className="ops-status-dot" />{children || normalized}</span>;
+  const label = children || (normalized.charAt(0).toUpperCase() + normalized.slice(1));
+  return (
+    <StatusBadge
+      status={normalized}
+      label={label}
+      pulse={normalized === 'warning' || normalized === 'critical' || normalized === 'down'}
+      size="sm"
+    />
+  );
 }
 
-function ResourceHistoryChart({ title, field, history, threshold, color, rangeSeconds }) {
+function CustomResourceTooltip({ active, payload, unit = '%', threshold }) {
+  if (active && payload && payload.length) {
+    const data = payload[0].payload;
+    const val = payload[0].value;
+    const isCrit = threshold?.critical && val >= threshold.critical;
+    const isWarn = threshold?.warning && val >= threshold.warning;
+    return (
+      <div style={{
+        background: 'var(--chart-tooltip-bg, #ffffff)',
+        border: '1px solid var(--chart-tooltip-border, #e2e8f0)',
+        borderRadius: '8px',
+        padding: '8px 12px',
+        boxShadow: 'var(--shadow-dropdown, 0 8px 24px rgba(0, 0, 0, 0.15))',
+        color: 'var(--text-primary, #0f172a)'
+      }}>
+        <div style={{ fontSize: '11px', color: 'var(--text-muted, #64748b)', marginBottom: '4px' }}>
+          {data.fullTime || 'Sample'}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--text-primary, #0f172a)', fontFamily: 'var(--font-mono, monospace)' }}>
+            {Number(val).toFixed(1)}{unit}
+          </span>
+          <span style={{
+            fontSize: '10px',
+            fontWeight: 700,
+            padding: '2px 6px',
+            borderRadius: '4px',
+            background: isCrit ? 'var(--color-danger-bg)' : isWarn ? 'var(--color-warning-bg)' : 'var(--color-success-bg)',
+            color: isCrit ? 'var(--color-danger-text)' : isWarn ? 'var(--color-warning-text)' : 'var(--color-success-text)'
+          }}>
+            {isCrit ? 'CRITICAL' : isWarn ? 'WARNING' : 'NORMAL'}
+          </span>
+        </div>
+      </div>
+    );
+  }
+  return null;
+}
+
+function ResourceHistoryChart({ title, field, history = [], threshold, color, rangeSeconds }) {
   const cutoff = Date.now() - rangeSeconds * 1000;
-  const points = history.filter((sample) => {
+  const historyList = Array.isArray(history) ? history : [];
+  const points = historyList.filter((sample) => {
     const time = new Date(sample.sampled_at).getTime();
-    return Number.isFinite(time)
-      && time >= cutoff
-      && sample[field] !== null
-      && sample[field] !== undefined
-      && Number.isFinite(Number(sample[field]));
+    return (
+      Number.isFinite(time) &&
+      time >= cutoff &&
+      sample[field] !== null &&
+      sample[field] !== undefined &&
+      Number.isFinite(Number(sample[field]))
+    );
   });
-  const chartPoints = points.map((sample, index) => {
-    const x = points.length < 2 ? 0 : (index / (points.length - 1)) * 1000;
-    const y = 176 - (Math.max(0, Math.min(100, Number(sample[field])) / 100) * 156);
-    return { x, y, value: Number(sample[field]), sampledAt: sample.sampled_at };
+
+  const chartData = points.map((sample) => {
+    const d = new Date(sample.sampled_at);
+    return {
+      time: d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      fullTime: d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      value: Number(sample[field])
+    };
   });
-  const path = chartPoints.length > 1
-    ? `M ${chartPoints.map((point) => `${point.x},${point.y}`).join(' L ')}`
-    : '';
-  const warningY = 176 - (threshold.warning / 100) * 156;
-  const criticalY = 176 - (threshold.critical / 100) * 156;
 
   return (
     <article className="ops-history-card">
       <div className="ops-history-card-heading">
-        <div><h3>{title}</h3><span>{points.length} stored samples</span></div>
-        <div className="ops-history-legend"><span><i style={{ background: color }} />Utilization</span></div>
+        <div>
+          <h3>{title}</h3>
+          <span>{points.length} stored samples</span>
+        </div>
+        <div className="ops-history-legend">
+          <span><i style={{ background: color }} />Utilization</span>
+        </div>
       </div>
-      {points.length < 2 ? (
+      {chartData.length < 2 ? (
         <div className="ops-chart-empty-state">
           <Activity size={17} />
-          <span>{points.length ? 'Waiting for another persisted sample.' : 'No samples in this time range.'}</span>
+          <span>{chartData.length ? 'Waiting for another persisted sample.' : 'No samples in this time range.'}</span>
         </div>
       ) : (
-        <svg className="ops-history-chart" viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label={`${title} over selected time range`}>
-          {[20, 70, 120, 170].map((y) => <line key={`grid-${y}`} x1="0" y1={y} x2="1000" y2={y} className="ops-chart-gridline" />)}
-          <line x1="0" y1={warningY} x2="1000" y2={warningY} className="ops-threshold-line threshold-warning" />
-          <line x1="0" y1={criticalY} x2="1000" y2={criticalY} className="ops-threshold-line threshold-critical" />
-          <path d={path} fill="none" stroke={color} strokeWidth="3" vectorEffect="non-scaling-stroke" />
-          {chartPoints.map((point, index) => (
-            <circle key={`${point.sampledAt}-${index}`} cx={point.x} cy={point.y} r="3" fill={color}>
-              <title>{`${new Date(point.sampledAt).toLocaleString()}: ${point.value.toFixed(1)}%`}</title>
-            </circle>
-          ))}
-        </svg>
+        <div style={{ width: '100%', height: 180, marginTop: '0.75rem' }}>
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -25, bottom: 0 }}>
+              <defs>
+                <linearGradient id={`grad-${field}`} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor={color} stopOpacity={0.35} />
+                  <stop offset="95%" stopColor={color} stopOpacity={0.0} />
+                </linearGradient>
+              </defs>
+              <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid, #f1f5f9)" vertical={false} />
+              <XAxis dataKey="time" stroke="var(--chart-axis, #94a3b8)" tick={{ fontSize: 10, fill: 'var(--chart-axis, #94a3b8)' }} minTickGap={25} />
+              <YAxis domain={[0, 100]} stroke="var(--chart-axis, #94a3b8)" tick={{ fontSize: 10, fill: 'var(--chart-axis, #94a3b8)' }} tickFormatter={(v) => `${v}%`} />
+              <Tooltip content={<CustomResourceTooltip threshold={threshold} unit="%" />} />
+              {threshold?.warning && (
+                <ReferenceLine
+                  y={threshold.warning}
+                  stroke="#f59e0b"
+                  strokeDasharray="4 4"
+                  strokeWidth={1.5}
+                />
+              )}
+              {threshold?.critical && (
+                <ReferenceLine
+                  y={threshold.critical}
+                  stroke="#ef4444"
+                  strokeDasharray="4 4"
+                  strokeWidth={1.5}
+                />
+              )}
+              <Area
+                type="monotone"
+                dataKey="value"
+                stroke={color}
+                strokeWidth={2}
+                fill={`url(#grad-${field})`}
+                dot={false}
+                activeDot={{ r: 4, stroke: '#fff', strokeWidth: 2 }}
+              />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
       )}
       <div className="ops-history-card-foot">
-        <span>Warn {threshold.warning}%</span><span>Critical {threshold.critical}%</span>
+        <span>Warn {threshold.warning}%</span>
+        <span>Critical {threshold.critical}%</span>
         <span>{points[0] ? new Date(points[0].sampled_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}</span>
         <span>{points.at(-1) ? new Date(points.at(-1).sampled_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}</span>
       </div>
@@ -112,75 +198,109 @@ function ResourceHistoryChart({ title, field, history, threshold, color, rangeSe
   );
 }
 
-function NetworkHistoryChart({ history, rangeSeconds }) {
+function CustomNetworkTooltip({ active, payload }) {
+  if (active && payload && payload.length) {
+    const data = payload[0].payload;
+    return (
+      <div style={{
+        background: 'var(--chart-tooltip-bg, #ffffff)',
+        border: '1px solid var(--chart-tooltip-border, #e2e8f0)',
+        borderRadius: '8px',
+        padding: '8px 12px',
+        boxShadow: 'var(--shadow-dropdown, 0 8px 24px rgba(0, 0, 0, 0.15))',
+        color: 'var(--text-primary, #0f172a)'
+      }}>
+        <div style={{ fontSize: '11px', color: 'var(--text-muted, #64748b)', marginBottom: '4px' }}>
+          {data.fullTime || 'Sample'}
+        </div>
+        <div style={{ fontSize: '12px', color: '#0284c7', fontFamily: 'var(--font-mono, monospace)', fontWeight: 600 }}>
+          Rx: {formatBytesPerSecond(data.received)}
+        </div>
+        <div style={{ fontSize: '12px', color: '#059669', fontFamily: 'var(--font-mono, monospace)', fontWeight: 600 }}>
+          Tx: {formatBytesPerSecond(data.sent)}
+        </div>
+      </div>
+    );
+  }
+  return null;
+}
+
+function NetworkHistoryChart({ history = [], rangeSeconds }) {
   const cutoff = Date.now() - rangeSeconds * 1000;
-  const points = history.filter((sample) => {
+  const historyList = Array.isArray(history) ? history : [];
+  const points = historyList.filter((sample) => {
     const time = new Date(sample.sampled_at).getTime();
-    return Number.isFinite(time)
-      && time >= cutoff
-      && ((sample.network_received_bytes_per_second !== null
-        && sample.network_received_bytes_per_second !== undefined
-        && Number.isFinite(Number(sample.network_received_bytes_per_second)))
-        || (sample.network_sent_bytes_per_second !== null
-          && sample.network_sent_bytes_per_second !== undefined
-          && Number.isFinite(Number(sample.network_sent_bytes_per_second))));
+    return (
+      Number.isFinite(time) &&
+      time >= cutoff &&
+      ((sample.network_received_bytes_per_second !== null &&
+        sample.network_received_bytes_per_second !== undefined &&
+        Number.isFinite(Number(sample.network_received_bytes_per_second))) ||
+        (sample.network_sent_bytes_per_second !== null &&
+          sample.network_sent_bytes_per_second !== undefined &&
+          Number.isFinite(Number(sample.network_sent_bytes_per_second))))
+    );
   });
+
+  const chartData = points.map((sample) => {
+    const d = new Date(sample.sampled_at);
+    return {
+      time: d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      fullTime: d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      received: Number(sample.network_received_bytes_per_second) || 0,
+      sent: Number(sample.network_sent_bytes_per_second) || 0
+    };
+  });
+
   const maxRate = Math.max(
     1,
-    ...points.flatMap((sample) => [
-      Number(sample.network_received_bytes_per_second) || 0,
-      Number(sample.network_sent_bytes_per_second) || 0
-    ])
+    ...chartData.flatMap((d) => [d.received, d.sent])
   );
-  const getPath = (field) => {
-    const values = points.filter((sample) => (
-      sample[field] !== null
-      && sample[field] !== undefined
-      && Number.isFinite(Number(sample[field]))
-    ));
-    if (values.length < 2) return '';
-    return `M ${values.map((sample, index) => {
-      const x = (index / (values.length - 1)) * 1000;
-      const y = 176 - (Math.min(maxRate, Number(sample[field])) / maxRate) * 156;
-      return `${x},${y}`;
-    }).join(' L ')}`;
-  };
-  const receivePath = getPath('network_received_bytes_per_second');
-  const sendPath = getPath('network_sent_bytes_per_second');
 
   return (
     <article className="ops-history-card">
       <div className="ops-history-card-heading">
-        <div><h3>Network throughput</h3><span>{points.length} stored samples</span></div>
+        <div>
+          <h3>Network throughput</h3>
+          <span>{points.length} stored samples</span>
+        </div>
         <div className="ops-network-legend">
-          <span><i className="received" />Received</span><span><i className="sent" />Sent</span>
+          <span><i className="received" style={{ background: '#38bdf8' }} />Received</span>
+          <span><i className="sent" style={{ background: '#34d399' }} />Sent</span>
         </div>
       </div>
-      {points.length < 2 ? (
-        <div className="ops-chart-empty-state"><Network size={17} /><span>Waiting for two network samples in this range.</span></div>
+      {chartData.length < 2 ? (
+        <div className="ops-chart-empty-state">
+          <Network size={17} />
+          <span>Waiting for two network samples in this range.</span>
+        </div>
       ) : (
-        <svg className="ops-history-chart" viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label="Network throughput over selected time range">
-          {[20, 70, 120, 170].map((y) => <line key={`network-grid-${y}`} x1="0" y1={y} x2="1000" y2={y} className="ops-chart-gridline" />)}
-          {receivePath && <path d={receivePath} fill="none" stroke="#347fbe" strokeWidth="3" vectorEffect="non-scaling-stroke" />}
-          {sendPath && <path d={sendPath} fill="none" stroke="#198c7b" strokeWidth="3" vectorEffect="non-scaling-stroke" />}
-        </svg>
+        <div style={{ width: '100%', height: 180, marginTop: '0.75rem' }}>
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -25, bottom: 0 }}>
+              <defs>
+                <linearGradient id="grad-rx" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#38bdf8" stopOpacity={0.3} />
+                  <stop offset="95%" stopColor="#38bdf8" stopOpacity={0.0} />
+                </linearGradient>
+                <linearGradient id="grad-tx" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#34d399" stopOpacity={0.3} />
+                  <stop offset="95%" stopColor="#34d399" stopOpacity={0.0} />
+                </linearGradient>
+              </defs>
+              <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid, #f1f5f9)" vertical={false} />
+              <XAxis dataKey="time" stroke="var(--chart-axis, #94a3b8)" tick={{ fontSize: 10, fill: 'var(--chart-axis, #94a3b8)' }} minTickGap={25} />
+              <YAxis stroke="var(--chart-axis, #94a3b8)" tick={{ fontSize: 10, fill: 'var(--chart-axis, #94a3b8)' }} tickFormatter={(v) => formatBytesPerSecond(v)} />
+              <Tooltip content={<CustomNetworkTooltip />} />
+              <Area type="monotone" dataKey="received" stroke="#0284c7" strokeWidth={2} fill="url(#grad-rx)" dot={false} />
+              <Area type="monotone" dataKey="sent" stroke="#059669" strokeWidth={2} fill="url(#grad-tx)" dot={false} />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
       )}
-      <div className="ops-history-card-foot is-network-scale"><span>Scale maximum</span><span>{formatBytesPerSecond(maxRate)}</span><span>0 B/s</span></div>
-    </article>
-  );
-}
-
-function ResourceCard({ title, value, unit, metric, icon: Icon, metrics, thresholds, sampledAt, now }) {
-  const alert = metrics?.alerts?.find((item) => item.metric === metric);
-  const state = alert?.state || (value === null || value === undefined ? 'unknown' : 'healthy');
-  const limit = thresholds?.[metric];
-  return (
-    <article className="ops-kpi-card ops-resource-kpi">
-      <div className="ops-kpi-label"><Icon size={15} />{title}<StateBadge state={state}>{alert?.state || (state === 'healthy' ? 'Normal' : 'Unavailable')}</StateBadge></div>
-      <div className="ops-kpi-value">{formatNumber(value, unit)}</div>
-      <div className="ops-resource-kpi-footer">
-        <span>Warning {limit?.warning ?? '—'}% · Critical {limit?.critical ?? '—'}%</span>
-        <span>{timeAgo(sampledAt, now)}</span>
+      <div className="ops-history-card-foot is-network-scale">
+        <span>Peak {formatBytesPerSecond(maxRate)}</span>
+        <span>0 B/s</span>
       </div>
     </article>
   );
@@ -199,7 +319,7 @@ function ServiceMetric({ label, value, detail, Icon, state }) {
 export default function LiveMonitoringPanel({
   systemStatus,
   metrics,
-  history,
+  history = [],
   historyError,
   endpointStatus
 }) {
@@ -212,12 +332,12 @@ export default function LiveMonitoringPanel({
 
   const historyInRange = useMemo(() => {
     const cutoff = now - rangeSeconds * 1000;
-    return history.filter((sample) => new Date(sample.sampled_at).getTime() >= cutoff);
+    const historyList = Array.isArray(history) ? history : [];
+    return historyList.filter((sample) => new Date(sample.sampled_at).getTime() >= cutoff);
   }, [history, now, rangeSeconds]);
   const thresholds = metrics?.thresholds || {};
   const service = metrics?.service || {};
   const database = systemStatus?.dependencies?.postgresql || { status: 'UNKNOWN' };
-  const containers = metrics?.containers || { status: 'UNAVAILABLE', items: [] };
   const processes = metrics?.top_processes || [];
   const metricFresh = endpointStatus?.metrics && metrics?.sampled_at
     && now - new Date(metrics.sampled_at).getTime() < 30_000;
@@ -225,25 +345,41 @@ export default function LiveMonitoringPanel({
   return (
     <div className="ops-live-monitor">
       <div className="ops-live-toolbar">
-        <div className="ops-live-freshness">
-          <span className={`ops-freshness-indicator ${metricFresh ? 'is-fresh' : 'is-stale'}`} />
-          <span>{timeAgo(metrics?.sampled_at, now)}</span>
-          <span className="ops-live-host">{metrics?.host?.name || 'Host not reported'} · {metrics?.host?.platform || 'Platform unavailable'}</span>
+        <div className="ops-live-toolbar-left">
+          <div className="ops-live-freshness">
+            <span className={`ops-freshness-indicator ${metricFresh ? 'is-fresh' : 'is-stale'}`} />
+            <span className="ops-freshness-text">{timeAgo(metrics?.sampled_at, now)}</span>
+          </div>
+          <div className="ops-toolbar-sep" />
+          <div className="ops-host-badge">
+            <Server size={14} className="ops-host-icon" />
+            <span className="ops-host-name">EC2-1 (App) &amp; EC2-2 (DevOps)</span>
+            <span className="ops-host-sep">·</span>
+            <span className="ops-host-platform">Cluster Node Telemetry</span>
+          </div>
         </div>
-        <label className="ops-range-selector">
-          <Clock3 size={14} />
-          <span>History</span>
-          <select value={rangeSeconds} onChange={(event) => setRangeSeconds(Number(event.target.value))}>
-            {RANGE_OPTIONS.map((option) => <option key={option.seconds} value={option.seconds}>{option.label}</option>)}
-          </select>
-        </label>
-      </div>
 
-      <section className="ops-kpi-grid ops-live-resource-grid" aria-label="Host utilization and thresholds">
-        <ResourceCard title="CPU utilization" value={metrics?.cpu?.percent} unit="%" metric="cpu" icon={Cpu} metrics={metrics} thresholds={thresholds} sampledAt={metrics?.sampled_at} now={now} />
-        <ResourceCard title="Memory utilization" value={metrics?.memory?.percent} unit="%" metric="memory" icon={HardDrive} metrics={metrics} thresholds={thresholds} sampledAt={metrics?.sampled_at} now={now} />
-        <ResourceCard title="Disk utilization" value={metrics?.disk?.percent} unit="%" metric="disk" icon={Server} metrics={metrics} thresholds={thresholds} sampledAt={metrics?.sampled_at} now={now} />
-      </section>
+        <div className="ops-live-toolbar-right">
+          <div className="ops-range-pill-group">
+            <div className="ops-range-label">
+              <Clock3 size={13} />
+              <span>Time Window:</span>
+            </div>
+            <div className="ops-range-buttons">
+              {RANGE_OPTIONS.map((option) => (
+                <button
+                  key={option.seconds}
+                  type="button"
+                  className={`ops-range-btn ${rangeSeconds === option.seconds ? 'is-active' : ''}`}
+                  onClick={() => setRangeSeconds(option.seconds)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
 
       <section className="ops-panel">
         <div className="ops-panel-header">
@@ -295,38 +431,6 @@ export default function LiveMonitoringPanel({
           ) : <div className="ops-empty-state"><Server size={16} /><span>Process data is unavailable.</span></div>}
         </section>
       </div>
-
-      <section className="ops-panel">
-        <div className="ops-panel-header"><div><h2>Container telemetry</h2><p>Docker stats from the host Docker CLI; unavailable when the daemon or CLI cannot be reached.</p></div><StateBadge state={containers.status}>{containers.status}</StateBadge></div>
-        {containers.reason && containers.status !== 'UP' && <div className="ops-data-notice"><Workflow size={15} /><span>{containers.reason}</span></div>}
-        {containers.items?.length ? (
-          <div className="ops-table-wrap">
-            <table className="ops-table">
-              <thead><tr><th>Container</th><th>CPU</th><th>Memory</th><th>Network I/O</th><th>Block I/O</th><th>Processes</th></tr></thead>
-              <tbody>{containers.items.map((container) => (
-                <tr key={container.id || container.name}>
-                  <td>{container.name}</td><td>{container.cpu_percent || '—'}</td><td>{container.memory_usage || '—'} ({container.memory_percent || '—'})</td>
-                  <td>{container.network_io || '—'}</td><td>{container.block_io || '—'}</td><td>{container.pids || '—'}</td>
-                </tr>
-              ))}</tbody>
-            </table>
-          </div>
-        ) : containers.status === 'UP' ? (
-          <div className="ops-empty-state"><CheckCircle2 size={17} /><span>No running Docker containers were returned.</span></div>
-        ) : null}
-      </section>
-
-      <section className="ops-panel ops-live-alerts">
-        <div className="ops-panel-header"><div><h2>Threshold events</h2><p>Current resource readings against configured thresholds</p></div></div>
-        {metrics?.alerts?.length ? metrics.alerts.map((alert) => (
-          <div className={`ops-threshold-alert ${alert.state}`} key={alert.metric}>
-            <AlertTriangle size={15} /><strong>{alert.metric.toUpperCase()}</strong><span>{alert.message}</span>
-            <StateBadge state={alert.state}>{alert.state}</StateBadge>
-          </div>
-        )) : (
-          <div className="ops-empty-state"><CheckCircle2 size={17} /><span>No resource thresholds are currently breached.</span></div>
-        )}
-      </section>
     </div>
   );
 }
