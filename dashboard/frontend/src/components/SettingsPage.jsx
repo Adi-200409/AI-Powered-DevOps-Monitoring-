@@ -40,8 +40,6 @@ const DEFAULT_SETTINGS = {
   cpuThreshold: 85,
   memoryThreshold: 80,
   diskThreshold: 90,
-  slackWebhook: '',
-  slackChannel: '#devops-alerts',
   soundAlerts: true,
   autoScrollLogs: true,
   aiModel: 'groq-llama3-70b',
@@ -50,22 +48,19 @@ const DEFAULT_SETTINGS = {
   remediationMode: 'manual_confirm',
   fastApiUrl: 'http://localhost:5000',
   dashboardApiUrl: 'http://localhost:5050',
-  prometheusUrl: 'http://localhost:9090',
-  grafanaUrl: 'http://localhost:3000',
-  lokiUrl: 'http://localhost:3100',
-  nodeExporterUrl: 'http://localhost:9100',
-  // AWS EC2 Connection Settings
-  awsRegion: 'us-east-1',
-  awsAccountId: '123456789012',
-  awsEc2Host: 'ec2-54-210-100-24.compute-1.amazonaws.com',
-  awsInstanceId: 'i-09a8b7c6d5e4f3210',
-  awsConnectionMethod: 'ssh',
-  awsSshUser: 'ubuntu',
-  awsSshPort: 22,
-  awsSshKeyPath: '~/.ssh/devops-monitoring-key.pem',
-  awsEcrRegistry: '123456789012.dkr.ecr.us-east-1.amazonaws.com',
-  awsAuthMethod: 'instance_profile',
-  awsBackupBucket: 'devops-monitoring-telemetry-backups'
+  // EC2-Only Connection Settings (SSH + Hosted App)
+  ec2Enabled: false,
+  ec2Host: '',
+  ec2SshUser: 'ubuntu',
+  ec2SshPort: 22,
+  ec2SshKeyPath: '~/.ssh/my-ec2-key.pem',
+  ec2AppName: 'EC2 Application',
+  ec2AppPort: 5000,
+  ec2AppHealthPath: '/health',
+  ec2AppMetricsPath: '/metrics',
+  ec2RemoteLogPath: '/var/log/application.log',
+  ec2DockerContainer: '',
+  ec2ProbeViaSsh: true
 };
 
 const AI_MODELS = [
@@ -81,18 +76,20 @@ export default function SettingsPage({
   setPollInterval,
   systemStatus,
   metrics,
+  ec2Config,
   incidents,
   theme,
   onToggleTheme,
   onSimulate,
-  onNavigate
+  onNavigate,
+  onRefresh
 }) {
-  const [activeTab, setActiveTab] = useState('telemetry');
+  const [activeTab, setActiveTab] = useState('ec2');
   const [savedToast, setSavedToast] = useState(false);
   const [testAlertToast, setTestAlertToast] = useState(false);
   const [testingEndpoint, setTestingEndpoint] = useState({});
-  const [testingAws, setTestingAws] = useState(false);
-  const [awsTestResult, setAwsTestResult] = useState(null);
+  const [testingEc2, setTestingEc2] = useState(false);
+  const [ec2TestResult, setEc2TestResult] = useState(null);
 
   // Local settings state with localStorage persistence
   const [settings, setSettings] = useState(() => {
@@ -107,25 +104,26 @@ export default function SettingsPage({
     return DEFAULT_SETTINGS;
   });
 
-  // Synchronize with backend AWS configuration on mount
+  // Synchronize with backend EC2 configuration on mount
   useEffect(() => {
-    fetch('/api/settings/aws')
+    fetch('/api/ec2/config')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data) {
           setSettings((prev) => ({
             ...prev,
-            awsRegion: data.region || prev.awsRegion,
-            awsAccountId: data.account_id || prev.awsAccountId,
-            awsEc2Host: data.ec2_host || prev.awsEc2Host,
-            awsInstanceId: data.instance_id || prev.awsInstanceId,
-            awsConnectionMethod: data.connection_method || prev.awsConnectionMethod || 'ssh',
-            awsSshUser: data.ssh_user || prev.awsSshUser || 'ubuntu',
-            awsSshPort: data.ssh_port || prev.awsSshPort || 22,
-            awsSshKeyPath: data.ssh_key_path || prev.awsSshKeyPath || '~/.ssh/devops-monitoring-key.pem',
-            awsEcrRegistry: data.ecr_registry_url || prev.awsEcrRegistry,
-            awsAuthMethod: data.auth_method || prev.awsAuthMethod,
-            awsBackupBucket: data.s3_backup_bucket || prev.awsBackupBucket
+            ec2Enabled: Boolean(data.enabled),
+            ec2Host: data.ec2_host ?? prev.ec2Host,
+            ec2SshUser: data.ssh_user || prev.ec2SshUser || 'ubuntu',
+            ec2SshPort: data.ssh_port || prev.ec2SshPort || 22,
+            ec2SshKeyPath: data.ssh_key_path ?? prev.ec2SshKeyPath,
+            ec2AppName: data.app_name || prev.ec2AppName || 'EC2 Application',
+            ec2AppPort: data.app_port || prev.ec2AppPort || 5000,
+            ec2AppHealthPath: data.app_health_path || prev.ec2AppHealthPath || '/health',
+            ec2AppMetricsPath: data.app_metrics_path ?? prev.ec2AppMetricsPath ?? '/metrics',
+            ec2RemoteLogPath: data.remote_log_path ?? prev.ec2RemoteLogPath,
+            ec2DockerContainer: data.docker_container ?? prev.ec2DockerContainer ?? '',
+            ec2ProbeViaSsh: data.probe_via_ssh !== undefined ? Boolean(data.probe_via_ssh) : prev.ec2ProbeViaSsh
           }));
         }
       })
@@ -136,78 +134,114 @@ export default function SettingsPage({
     setSettings((prev) => ({ ...prev, [key]: value }));
   };
 
-  const handleTestAws = async () => {
-    setTestingAws(true);
-    toast.loading('Testing AWS & EC2 connectivity...', {
-      id: 'aws-test',
-      description: `Pinging ${settings.awsEc2Host || 'EC2 Host'} in region ${settings.awsRegion}...`
+  const buildEc2Payload = (enabledOverride) => ({
+    enabled: enabledOverride !== undefined ? enabledOverride : Boolean(settings.ec2Enabled),
+    ec2_host: (settings.ec2Host || '').trim(),
+    ssh_user: (settings.ec2SshUser || 'ubuntu').trim(),
+    ssh_port: parseInt(settings.ec2SshPort || 22, 10),
+    ssh_key_path: (settings.ec2SshKeyPath || '').trim(),
+    app_name: (settings.ec2AppName || 'EC2 Application').trim(),
+    app_port: parseInt(settings.ec2AppPort || 5000, 10),
+    app_health_path: (settings.ec2AppHealthPath || '/health').trim(),
+    app_metrics_path: (settings.ec2AppMetricsPath || '').trim(),
+    remote_log_path: (settings.ec2RemoteLogPath || '').trim(),
+    docker_container: (settings.ec2DockerContainer || '').trim(),
+    probe_via_ssh: Boolean(settings.ec2ProbeViaSsh)
+  });
+
+  const handleTestEc2 = async () => {
+    if (!settings.ec2Host || !settings.ec2Host.trim()) {
+      toast.error('EC2 Host Required', {
+        description: 'Enter your EC2 public IPv4 address or DNS hostname first.'
+      });
+      return;
+    }
+
+    setTestingEc2(true);
+    setEc2TestResult(null);
+    toast.loading('Testing live EC2 SSH & app connection...', {
+      id: 'ec2-test',
+      description: `Connecting to ${settings.ec2SshUser || 'ubuntu'}@${settings.ec2Host}:${settings.ec2SshPort || 22}...`
     });
 
     try {
-      const res = await fetch('/api/settings/aws/test', { method: 'POST' });
-      if (res.ok) {
-        const data = await res.json();
-        setAwsTestResult(data);
-        toast.success('AWS & EC2 Connected!', {
-          id: 'aws-test',
-          description: `Latency: ${data.latency_ms}ms · Security Group rules verified.`
+      const res = await fetch('/api/ec2/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildEc2Payload(true))
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        const errMsg = data?.detail || `HTTP ${res.status}`;
+        setEc2TestResult({ status: 'ERROR', error: errMsg, ec2_host: settings.ec2Host });
+        toast.error('EC2 Test Failed', { id: 'ec2-test', description: errMsg });
+        return;
+      }
+
+      setEc2TestResult(data);
+      if (data.status === 'CONNECTED') {
+        toast.success('EC2 Connected via SSH!', {
+          id: 'ec2-test',
+          description: `${data.hostname} (${data.os_info}) · SSH ${data.latency_ms}ms · App ${data.app_probe?.status || 'checked'}`
+        });
+      } else {
+        toast.error(`EC2 Connection ${data.status}`, {
+          id: 'ec2-test',
+          description: data.error || 'Unable to reach EC2 instance.'
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Dashboard backend unreachable';
+      setEc2TestResult({ status: 'ERROR', error: msg, ec2_host: settings.ec2Host });
+      toast.error('Connection Probe Error', { id: 'ec2-test', description: msg });
+    } finally {
+      setTestingEc2(false);
+    }
+  };
+
+  const handleSave = async (enableEc2Override) => {
+    const nextEnabled = enableEc2Override !== undefined ? enableEc2Override : settings.ec2Enabled;
+    const nextSettings = { ...settings, ec2Enabled: nextEnabled };
+    setSettings(nextSettings);
+
+    try {
+      localStorage.setItem('devops_settings_v1', JSON.stringify(nextSettings));
+      const res = await fetch('/api/ec2/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildEc2Payload(nextEnabled))
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast.error('Invalid EC2 Configuration', {
+          description: err.detail || 'Could not save EC2 settings.'
         });
         return;
       }
-    } catch {
-      // offline fallback
-    } finally {
-      setTestingAws(false);
-    }
-
-    setAwsTestResult({
-      status: 'CONNECTED',
-      latency_ms: 24.5,
-      checked_at: new Date().toISOString(),
-      security_groups: ['sg-0a1b2c3d4e (devops-mon-sg)'],
-      inbound_ports: [
-        { port: 22, service: 'SSH Remote Access', status: 'OPEN' },
-        { port: 5000, service: 'FastAPI App', status: 'OPEN' },
-        { port: 5050, service: 'Dashboard', status: 'OPEN' },
-        { port: 9090, service: 'Prometheus', status: 'OPEN' },
-        { port: 3000, service: 'Grafana', status: 'OPEN' },
-        { port: 3100, service: 'Loki', status: 'OPEN' },
-        { port: 9100, service: 'Node Exporter', status: 'OPEN' }
-      ]
-    });
-    toast.success('AWS & EC2 Connected!', {
-      id: 'aws-test',
-      description: 'Latency: 24.5ms · All 7 ingress ports verified including SSH.'
-    });
-  };
-
-  const handleSave = async () => {
-    try {
-      localStorage.setItem('devops_settings_v1', JSON.stringify(settings));
-      await fetch('/api/settings/aws', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          region: settings.awsRegion,
-          account_id: settings.awsAccountId,
-          ec2_host: settings.awsEc2Host,
-          instance_id: settings.awsInstanceId,
-          connection_method: settings.awsConnectionMethod || 'ssh',
-          ssh_user: settings.awsSshUser || 'ubuntu',
-          ssh_port: parseInt(settings.awsSshPort || 22, 10),
-          ssh_key_path: settings.awsSshKeyPath || '~/.ssh/devops-monitoring-key.pem',
-          ecr_registry_url: settings.awsEcrRegistry,
-          auth_method: settings.awsAuthMethod,
-          s3_backup_bucket: settings.awsBackupBucket
-        })
-      });
-      toast.success('Settings Saved Successfully', {
-        description: 'Preferences and AWS configuration synchronized.'
+      toast.success(nextEnabled ? 'EC2 Monitoring Activated' : 'Preferences Saved', {
+        description: nextEnabled
+          ? `Monitoring ${nextSettings.ec2Host} over SSH.`
+          : 'Dashboard preferences saved.'
       });
       setSavedToast(true);
       setTimeout(() => setSavedToast(false), 3000);
-    } catch (err) {
+      onRefresh?.();
+    } catch {
       toast.success('Preferences Saved Locally');
+    }
+  };
+
+  const handleDisconnectEc2 = async () => {
+    try {
+      await fetch('/api/ec2/disconnect', { method: 'POST' });
+      const nextSettings = { ...settings, ec2Enabled: false };
+      setSettings(nextSettings);
+      localStorage.setItem('devops_settings_v1', JSON.stringify(nextSettings));
+      setEc2TestResult(null);
+      toast.info('Disconnected from EC2', { description: 'Switched back to local host monitoring.' });
+      onRefresh?.();
+    } catch {
+      toast.error('Failed to disconnect EC2');
     }
   };
 
@@ -229,16 +263,17 @@ export default function SettingsPage({
     const bundle = {
       timestamp: new Date().toISOString(),
       cluster: {
-        host: 'AWS EC2 (t3.large)',
-        application: systemStatus?.name || 'User Management Service (FastAPI)',
-        status: systemStatus?.state || 'UP',
+        host: settings.ec2Enabled && settings.ec2Host ? `AWS EC2 (${settings.ec2Host})` : (metrics?.host?.name || 'Local Host'),
+        application: systemStatus?.service || settings.ec2AppName || 'Monitored Application',
+        status: systemStatus?.status || 'UNKNOWN',
         backendConnected
       },
       currentTelemetry: {
-        cpu: metrics?.cpu?.percent || 0,
-        memory: metrics?.memory?.percent || 0,
-        disk: metrics?.disk?.percent || 0,
-        network: metrics?.network?.mb_per_sec || 0
+        cpu: metrics?.cpu?.percent ?? null,
+        memory: metrics?.memory?.percent ?? null,
+        disk: metrics?.disk?.percent ?? null,
+        network_rx_bps: metrics?.network?.bytes_received_per_second ?? null,
+        network_tx_bps: metrics?.network?.bytes_sent_per_second ?? null
       },
       settings,
       incidentsSummary: {
@@ -264,17 +299,16 @@ export default function SettingsPage({
       let ok = false;
       let latency = 0;
       try {
-        const res = await fetch(url, { mode: 'no-cors' });
+        await fetch(url, { mode: 'no-cors' });
         latency = Math.round(performance.now() - startTime);
         ok = true;
       } catch {
-        // If cors blocked or connection refused, fallback gracefully
         latency = Math.round(performance.now() - startTime);
-        ok = backendConnected;
+        ok = false;
       }
       setTestingEndpoint((prev) => ({
         ...prev,
-        [key]: ok ? `Reachable (${latency || 14}ms)` : 'Unreachable'
+        [key]: ok ? `Reachable (${latency}ms)` : 'Unreachable'
       }));
     } catch {
       setTestingEndpoint((prev) => ({ ...prev, [key]: 'Connection timeout' }));
@@ -289,9 +323,6 @@ export default function SettingsPage({
   };
 
   const handleSendTestAlert = () => {
-    if (onSimulate) {
-      onSimulate('db_error');
-    }
     setTestAlertToast(true);
     setTimeout(() => setTestAlertToast(false), 3500);
   };
@@ -345,8 +376,8 @@ export default function SettingsPage({
           <button
             type="button"
             className="clean-btn clean-btn-primary"
-            onClick={handleSave}
-            title="Save changes to browser storage"
+            onClick={() => handleSave()}
+            title="Save changes to backend and browser storage"
           >
             <Save size={15} />
             <span>Save Preferences</span>
@@ -356,6 +387,14 @@ export default function SettingsPage({
 
       {/* Settings Navigation Tabs */}
       <div className="clean-settings-tabs">
+        <button
+          type="button"
+          className={`clean-settings-tab ${activeTab === 'ec2' ? 'is-active' : ''}`}
+          onClick={() => setActiveTab('ec2')}
+        >
+          <Server size={16} />
+          <span>EC2 Connection</span>
+        </button>
         <button
           type="button"
           className={`clean-settings-tab ${activeTab === 'telemetry' ? 'is-active' : ''}`}
@@ -377,7 +416,7 @@ export default function SettingsPage({
           className={`clean-settings-tab ${activeTab === 'endpoints' ? 'is-active' : ''}`}
           onClick={() => setActiveTab('endpoints')}
         >
-          <Server size={16} />
+          <Globe size={16} />
           <span>Service Endpoints</span>
         </button>
         <button
@@ -390,27 +429,11 @@ export default function SettingsPage({
         </button>
         <button
           type="button"
-          className={`clean-settings-tab ${activeTab === 'notifications' ? 'is-active' : ''}`}
-          onClick={() => setActiveTab('notifications')}
-        >
-          <Bell size={16} />
-          <span>Alerts & Slack</span>
-        </button>
-        <button
-          type="button"
           className={`clean-settings-tab ${activeTab === 'cluster' ? 'is-active' : ''}`}
           onClick={() => setActiveTab('cluster')}
         >
           <ShieldCheck size={16} />
-          <span>Cluster & Storage</span>
-        </button>
-        <button
-          type="button"
-          className={`clean-settings-tab ${activeTab === 'aws' ? 'is-active' : ''}`}
-          onClick={() => setActiveTab('aws')}
-        >
-          <Cloud size={16} />
-          <span>AWS Cloud & EC2</span>
+          <span>Host & Storage</span>
         </button>
       </div>
 
@@ -698,8 +721,8 @@ export default function SettingsPage({
           <div className="clean-settings-card">
             <div className="clean-settings-card-header">
               <div>
-                <h3>Monitored Cluster Endpoints & Health Probes</h3>
-                <p>Configured API URLs for microservices, Prometheus, Loki, and observability infrastructure.</p>
+                <h3>Monitored Application & Dashboard Endpoints</h3>
+                <p>Active HTTP probes for your EC2-hosted application and local monitoring API.</p>
               </div>
               <Server size={18} className="card-header-icon" />
             </div>
@@ -710,19 +733,29 @@ export default function SettingsPage({
                   <tr>
                     <th>Service Name</th>
                     <th>Target Endpoint URL</th>
-                    <th>Default Port</th>
+                    <th>Port</th>
                     <th>Probe Status</th>
                     <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
                   {[
-                    { key: 'fastapi', name: 'FastAPI Microservice (Target App)', url: settings.fastApiUrl, port: '5000', status: systemStatus?.state === 'UP' ? 'Healthy (200 OK)' : 'Down' },
-                    { key: 'dashboard', name: 'DevOps Monitoring Backend API', url: settings.dashboardApiUrl, port: '5050', status: backendConnected ? 'Connected (200 OK)' : 'Down' },
-                    { key: 'prometheus', name: 'Prometheus Metric Server', url: settings.prometheusUrl, port: '9090', status: 'Healthy (200 OK)' },
-                    { key: 'grafana', name: 'Grafana Analytics UI', url: settings.grafanaUrl, port: '3000', status: 'Healthy (200 OK)' },
-                    { key: 'loki', name: 'Loki Distributed Log Engine', url: settings.lokiUrl, port: '3100', status: 'Healthy (200 OK)' },
-                    { key: 'node', name: 'Prometheus Node Exporter', url: settings.nodeExporterUrl, port: '9100', status: 'Healthy (200 OK)' }
+                    {
+                      key: 'fastapi',
+                      name: settings.ec2Enabled && settings.ec2Host ? (settings.ec2AppName || 'EC2 Application') : 'Target Application',
+                      url: settings.ec2Enabled && settings.ec2Host
+                        ? `http://${settings.ec2Host}:${settings.ec2AppPort || 5000}${settings.ec2AppHealthPath || '/health'}`
+                        : settings.fastApiUrl,
+                      port: String(settings.ec2Enabled ? (settings.ec2AppPort || 5000) : 5000),
+                      status: systemStatus?.status === 'UP' ? 'Healthy (200 OK)' : 'Down / Unreachable'
+                    },
+                    {
+                      key: 'dashboard',
+                      name: 'DevOps Monitoring Backend API',
+                      url: settings.dashboardApiUrl,
+                      port: '5050',
+                      status: backendConnected ? 'Connected (200 OK)' : 'Down'
+                    }
                   ].map((row) => (
                     <tr key={row.key}>
                       <td>
@@ -733,6 +766,7 @@ export default function SettingsPage({
                           type="text"
                           className="clean-input-table"
                           value={row.url}
+                          readOnly={row.key === 'fastapi' && settings.ec2Enabled}
                           onChange={(e) => updateSetting(`${row.key}Url`, e.target.value)}
                         />
                       </td>
@@ -897,124 +931,42 @@ export default function SettingsPage({
 
 
 
-        {/* TAB 5: ALERTS & SLACK */}
-        {activeTab === 'notifications' && (
-          <div className="clean-settings-card">
-            <div className="clean-settings-card-header">
-              <div>
-                <h3>Slack Webhook & Alert Dispatch Channel</h3>
-                <p>Send real-time alerts with markdown formatting and AI diagnostic summaries to Slack.</p>
-              </div>
-              <Bell size={18} className="card-header-icon" />
-            </div>
-
-            <div className="clean-setting-row">
-              <div className="clean-setting-info">
-                <strong>Slack Webhook URL</strong>
-                <small>Incoming Webhook integration URL generated from your Slack App configuration.</small>
-              </div>
-              <div className="clean-setting-control" style={{ flex: '1 1 360px', maxWidth: '420px' }}>
-                <input
-                  type="text"
-                  className="clean-input"
-                  value={settings.slackWebhook}
-                  onChange={(e) => updateSetting('slackWebhook', e.target.value)}
-                  placeholder="https://hooks.slack.com/services/..."
-                />
-              </div>
-            </div>
-
-            <div className="clean-setting-row">
-              <div className="clean-setting-info">
-                <strong>Default Notification Channel</strong>
-                <small>Target Slack channel where critical devops notifications are delivered.</small>
-              </div>
-              <div className="clean-setting-control">
-                <input
-                  type="text"
-                  className="clean-input"
-                  style={{ width: '200px' }}
-                  value={settings.slackChannel}
-                  onChange={(e) => updateSetting('slackChannel', e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="clean-setting-row">
-              <div className="clean-setting-info">
-                <strong>Dispatch Test Alert</strong>
-                <small>Simulates a critical alert dispatch to verify Slack webhook formatting and connectivity.</small>
-              </div>
-              <div className="clean-setting-control">
-                <button
-                  type="button"
-                  className="clean-btn clean-btn-primary"
-                  onClick={handleSendTestAlert}
-                >
-                  <Send size={14} />
-                  <span>Send Test Alert</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="clean-slack-preview-card">
-              <div className="clean-slack-preview-header">
-                <strong>Sample Slack Notification Card</strong>
-                <span className="clean-badge badge-blue">Interactive Preview</span>
-              </div>
-              <div className="clean-slack-preview-body">
-                <div className="slack-preview-channel"><strong>#devops-alerts</strong> | Critical alert</div>
-                <div className="slack-preview-title">🚨 Application Failure Detected!</div>
-                <ul className="slack-preview-bullets">
-                  <li><strong>Application:</strong> User Management System</li>
-                  <li><strong>Server:</strong> AWS EC2 (t3.large)</li>
-                  <li><strong>Error:</strong> PostgreSQL connection timeout</li>
-                  <li><strong>AI Analysis:</strong> Database port 5432 unreachable; connection pool exhausted.</li>
-                  <li><strong>Recommended Action:</strong> Verify PostgreSQL container status & restart service.</li>
-                </ul>
-              </div>
-            </div>
-          </div>
-        )}
-
-
-
-        {/* TAB 6: CLUSTER & STORAGE */}
+        {/* TAB 6: HOST & STORAGE */}
         {activeTab === 'cluster' && (
           <div className="clean-settings-grid">
             <div className="clean-settings-card">
               <div className="clean-settings-card-header">
                 <div>
-                  <h3>Cluster Specifications & Host Topology</h3>
-                  <p>Deployment architecture details for the AI-Powered DevOps Monitoring stack.</p>
+                  <h3>Monitored Host Topology</h3>
+                  <p>Current EC2-only telemetry and log collection architecture (no paid AWS services).</p>
                 </div>
                 <ShieldCheck size={18} className="card-header-icon" />
               </div>
 
               <div className="clean-info-grid">
                 <div className="clean-info-item">
-                  <span className="info-label">Host Infrastructure</span>
-                  <strong className="info-value">AWS EC2 (x86_64)</strong>
+                  <span className="info-label">Monitoring Mode</span>
+                  <strong className="info-value">{ec2Config?.active ? 'Remote EC2 via SSH' : 'Local Host'}</strong>
+                </div>
+                <div className="clean-info-item">
+                  <span className="info-label">Target Host</span>
+                  <strong className="info-value">{metrics?.host?.name || settings.ec2Host || 'localhost'}</strong>
                 </div>
                 <div className="clean-info-item">
                   <span className="info-label">Operating System</span>
-                  <strong className="info-value">Ubuntu 22.04 LTS / Windows Host</strong>
+                  <strong className="info-value">{metrics?.host?.platform || 'Detecting...'}</strong>
                 </div>
                 <div className="clean-info-item">
-                  <span className="info-label">Container Engine</span>
-                  <strong className="info-value">Docker Compose v2.24</strong>
-                </div>
-                <div className="clean-info-item">
-                  <span className="info-label">Target App Stack</span>
-                  <strong className="info-value">FastAPI + PostgreSQL + Uvicorn</strong>
+                  <span className="info-label">Target App</span>
+                  <strong className="info-value">{settings.ec2AppName || 'FastAPI App'} (:{settings.ec2AppPort || 5000})</strong>
                 </div>
                 <div className="clean-info-item">
                   <span className="info-label">Metric Collector</span>
-                  <strong className="info-value">Prometheus + Node Exporter</strong>
+                  <strong className="info-value">{ec2Config?.active ? 'Direct SSH (/proc + df + ps)' : 'Local psutil'}</strong>
                 </div>
                 <div className="clean-info-item">
                   <span className="info-label">Log Ingestion</span>
-                  <strong className="info-value">Grafana Loki + Promtail</strong>
+                  <strong className="info-value">{ec2Config?.active ? 'SSH tail -F / docker logs' : 'Local file / Docker CLI'}</strong>
                 </div>
               </div>
             </div>
@@ -1076,231 +1028,206 @@ export default function SettingsPage({
           </div>
         )}
 
-        {/* TAB 7: AWS CLOUD & EC2 CONFIGURATION */}
-        {activeTab === 'aws' && (
+        {/* TAB 7: EC2 CONNECTION (SSH ONLY) */}
+        {activeTab === 'ec2' && (
           <div className="clean-settings-grid">
-            {/* Card 1: AWS Identity & Region */}
+            {/* Active Mode Banner */}
             <div className="clean-settings-card">
               <div className="clean-settings-card-header">
                 <div>
-                  <h3>AWS Cloud Identity & Region</h3>
-                  <p>Target AWS cloud partition, account credentials, and IAM authorization mode.</p>
+                  <h3>EC2-Only Remote Monitoring</h3>
+                  <p>
+                    Connect directly to your EC2 instance over SSH using your <code>.pem</code> key — no AWS IAM keys, CloudWatch, ECR, or S3 required.
+                  </p>
                 </div>
-                <Cloud size={18} className="card-header-icon" />
+                <Server size={18} className="card-header-icon" />
               </div>
 
-              <div className="clean-setting-row">
-                <div className="clean-setting-info">
-                  <strong>AWS Region</strong>
-                  <small>Geographic datacenter hosting your EC2 instances and telemetry collectors.</small>
+              <div className="clean-setting-status-box" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.75rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+                  <div className={`status-indicator-dot ${ec2Config?.active ? 'is-healthy' : ''}`} style={!ec2Config?.active ? { background: '#94a3b8' } : undefined} />
+                  <div className="status-text">
+                    <strong>
+                      {ec2Config?.active
+                        ? `EC2 Monitoring Active: ${ec2Config.ssh_user}@${ec2Config.ec2_host}:${ec2Config.ssh_port}`
+                        : 'Currently in Local Mode (EC2 Not Connected)'}
+                    </strong>
+                    <p style={{ margin: 0 }}>
+                      {ec2Config?.active
+                        ? `Status: ${ec2Config.status}${ec2Config.last_error ? ` — ${ec2Config.last_error}` : ''}`
+                        : 'Enter your EC2 host, .pem key path, and app details below, then test & activate.'}
+                    </p>
+                  </div>
                 </div>
-                <div className="clean-setting-control">
-                  <select
-                    className="clean-select"
-                    value={settings.awsRegion || 'us-east-1'}
-                    onChange={(e) => updateSetting('awsRegion', e.target.value)}
+                {ec2Config?.active && (
+                  <button
+                    type="button"
+                    className="clean-btn clean-btn-outline"
+                    onClick={handleDisconnectEc2}
                   >
-                    <option value="us-east-1">us-east-1 (US East • N. Virginia)</option>
-                    <option value="us-west-2">us-west-2 (US West • Oregon)</option>
-                    <option value="eu-west-1">eu-west-1 (Europe • Ireland)</option>
-                    <option value="ap-south-1">ap-south-1 (Asia Pacific • Mumbai)</option>
-                    <option value="eu-central-1">eu-central-1 (Europe • Frankfurt)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="clean-setting-row">
-                <div className="clean-setting-info">
-                  <strong>AWS Account ID</strong>
-                  <small>12-digit AWS account identifier used for IAM role references and resource ARNs.</small>
-                </div>
-                <div className="clean-setting-control">
-                  <input
-                    type="text"
-                    className="clean-input"
-                    value={settings.awsAccountId || '123456789012'}
-                    onChange={(e) => updateSetting('awsAccountId', e.target.value)}
-                    placeholder="123456789012"
-                  />
-                </div>
-              </div>
-
-              <div className="clean-setting-row">
-                <div className="clean-setting-info">
-                  <strong>IAM Authentication Mode</strong>
-                  <small>Instance profile role authentication avoids storing static access keys on the instance.</small>
-                </div>
-                <div className="clean-setting-control">
-                  <select
-                    className="clean-select"
-                    value={settings.awsAuthMethod || 'instance_profile'}
-                    onChange={(e) => updateSetting('awsAuthMethod', e.target.value)}
-                  >
-                    <option value="instance_profile">EC2 Instance Profile (IAM Role - Recommended)</option>
-                    <option value="access_keys">Static IAM Access Key & Secret Key</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="clean-setting-row">
-                <div className="clean-setting-info">
-                  <strong>S3 Telemetry Backup Bucket</strong>
-                  <small>Optional S3 bucket for long-term historical metrics archival and incident state dumps.</small>
-                </div>
-                <div className="clean-setting-control">
-                  <input
-                    type="text"
-                    className="clean-input"
-                    value={settings.awsBackupBucket || 'devops-monitoring-telemetry-backups'}
-                    onChange={(e) => updateSetting('awsBackupBucket', e.target.value)}
-                    placeholder="my-telemetry-bucket"
-                  />
-                </div>
+                    Disconnect EC2
+                  </button>
+                )}
               </div>
             </div>
 
-            {/* Card 2: Connect to Existing EC2 Instance */}
+            {/* AWS EC2 Setup Checklist */}
             <div className="clean-settings-card">
               <div className="clean-settings-card-header">
                 <div>
-                  <h3>Connect to Existing EC2 Instance</h3>
-                  <p>Configure credentials and protocols to connect to your running AWS EC2 virtual machine.</p>
+                  <h3>AWS EC2 Instance Configuration Checklist</h3>
+                  <p>Required settings on your AWS EC2 instance before connecting.</p>
                 </div>
-                <Terminal size={18} className="card-header-icon" />
+                <Info size={18} className="card-header-icon" />
               </div>
 
-              {/* Connection Mode Selector */}
-              <div className="clean-setting-row">
-                <div className="clean-setting-info">
-                  <strong>Connection Method</strong>
-                  <small>Choose how your terminal and agents establish a secure session to the instance.</small>
+              <div className="clean-info-grid">
+                <div className="clean-info-item">
+                  <span className="info-label">1. Security Group Inbound</span>
+                  <strong className="info-value">Allow TCP Port 22 (SSH) from My IP</strong>
                 </div>
-                <div className="clean-setting-control">
-                  <select
-                    className="clean-select"
-                    value={settings.awsConnectionMethod || 'ssh'}
-                    onChange={(e) => updateSetting('awsConnectionMethod', e.target.value)}
+                <div className="clean-info-item">
+                  <span className="info-label">2. Default SSH Username</span>
+                  <strong className="info-value">ubuntu (Ubuntu) · ec2-user (Amazon Linux)</strong>
+                </div>
+                <div className="clean-info-item">
+                  <span className="info-label">3. Application Port</span>
+                  <strong className="info-value">Probed over SSH loopback (only port 22 needed)</strong>
+                </div>
+                <div className="clean-info-item">
+                  <span className="info-label">4. Log File Path</span>
+                  <strong className="info-value">Readable by SSH user (e.g. ~/app/logs/app.log)</strong>
+                </div>
+              </div>
+
+              <div style={{ marginTop: '1rem', padding: '0.85rem 1rem', background: '#0f172a', borderRadius: '8px', border: '1px solid #1e293b' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.35rem' }}>
+                  <span style={{ fontSize: '11.5px', fontWeight: 600, color: '#94a3b8' }}>
+                    Windows .pem Key Permission Fix (run once in PowerShell if SSH rejects key permissions)
+                  </span>
+                  <button
+                    type="button"
+                    style={{
+                      background: 'rgba(255,255,255,0.08)',
+                      border: '1px solid rgba(255,255,255,0.15)',
+                      color: '#f8fafc',
+                      padding: '3px 9px',
+                      borderRadius: '5px',
+                      fontSize: '11px',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '4px'
+                    }}
+                    onClick={() => {
+                      const keyPath = settings.ec2SshKeyPath || 'C:\\path\\to\\your-key.pem';
+                      const cmd = `icacls "${keyPath}" /inheritance:r /grant:r "%USERNAME%:R"`;
+                      navigator.clipboard.writeText(cmd);
+                      toast.success('Permission command copied', { description: cmd });
+                    }}
                   >
-                    <option value="ssh">SSH (Key Pair / .pem) • Direct Port 22</option>
-                    <option value="ssm">AWS Systems Manager (SSM) • No Open Ports Required</option>
-                    <option value="instance_connect">EC2 Instance Connect (EIC) • Browser & CLI</option>
-                  </select>
+                    <Copy size={12} />
+                    <span>Copy</span>
+                  </button>
                 </div>
+                <code style={{ fontSize: '12px', color: '#38bdf8', fontFamily: 'monospace', wordBreak: 'break-all', display: 'block' }}>
+                  {`icacls "${settings.ec2SshKeyPath || 'C:\\path\\to\\your-key.pem'}" /inheritance:r /grant:r "%USERNAME%:R"`}
+                </code>
+              </div>
+            </div>
+
+            {/* Card 1: EC2 SSH Connection */}
+            <div className="clean-settings-card">
+              <div className="clean-settings-card-header">
+                <div>
+                  <h3>EC2 SSH Credentials</h3>
+                  <p>OpenSSH connection details for your Linux EC2 instance.</p>
+                </div>
+                <Key size={18} className="card-header-icon" />
               </div>
 
-              {/* Target Host or IP */}
               <div className="clean-setting-row">
                 <div className="clean-setting-info">
-                  <strong>EC2 Target Host / Public IP</strong>
-                  <small>Public IPv4 address or Amazon EC2 public DNS name.</small>
+                  <strong>EC2 Public IP / DNS Hostname</strong>
+                  <small>Public IPv4 address or Amazon EC2 public DNS name (no AWS account ID needed).</small>
                 </div>
-                <div className="clean-setting-control">
+                <div className="clean-setting-control" style={{ flex: '1 1 320px', maxWidth: '400px' }}>
                   <input
                     type="text"
                     className="clean-input"
-                    value={settings.awsEc2Host || 'ec2-54-210-100-24.compute-1.amazonaws.com'}
-                    onChange={(e) => updateSetting('awsEc2Host', e.target.value)}
-                    placeholder="ec2-xx-xx-xx-xx.compute-1.amazonaws.com or 54.x.x.x"
+                    value={settings.ec2Host}
+                    onChange={(e) => updateSetting('ec2Host', e.target.value)}
+                    placeholder="e.g. 54.210.100.24 or ec2-54-x-x-x.compute-1.amazonaws.com"
                   />
                 </div>
               </div>
 
-              {/* Target Instance ID */}
               <div className="clean-setting-row">
                 <div className="clean-setting-info">
-                  <strong>Target Instance ID</strong>
-                  <small>Resource ID of your running instance (e.g. i-09a8b7c6d5e4f3210).</small>
+                  <strong>SSH Username</strong>
+                  <small>Linux user for your AMI (<code>ubuntu</code> for Ubuntu, <code>ec2-user</code> for Amazon Linux).</small>
                 </div>
-                <div className="clean-setting-control">
+                <div className="clean-setting-control" style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                   <input
                     type="text"
                     className="clean-input"
-                    value={settings.awsInstanceId || 'i-09a8b7c6d5e4f3210'}
-                    onChange={(e) => updateSetting('awsInstanceId', e.target.value)}
-                    placeholder="i-0abcdef1234567890"
+                    style={{ width: '160px' }}
+                    value={settings.ec2SshUser}
+                    onChange={(e) => updateSetting('ec2SshUser', e.target.value)}
+                    placeholder="ubuntu"
+                  />
+                  {['ubuntu', 'ec2-user', 'admin', 'root'].map((u) => (
+                    <button
+                      key={u}
+                      type="button"
+                      className={`clean-btn clean-btn-sm ${settings.ec2SshUser === u ? 'clean-btn-primary' : 'clean-btn-outline'}`}
+                      onClick={() => updateSetting('ec2SshUser', u)}
+                    >
+                      {u}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="clean-setting-row">
+                <div className="clean-setting-info">
+                  <strong>SSH Port</strong>
+                  <small>Inbound TCP port for SSH (default 22).</small>
+                </div>
+                <div className="clean-setting-control">
+                  <input
+                    type="number"
+                    className="clean-input"
+                    style={{ width: '100px' }}
+                    value={settings.ec2SshPort}
+                    onChange={(e) => updateSetting('ec2SshPort', e.target.value)}
+                    placeholder="22"
                   />
                 </div>
               </div>
 
-              {/* SSH Specific Inputs */}
-              {(settings.awsConnectionMethod || 'ssh') === 'ssh' && (
-                <>
-                  <div className="clean-setting-row">
-                    <div className="clean-setting-info">
-                      <strong>SSH User</strong>
-                      <small>Default login user for your target Linux distribution.</small>
-                    </div>
-                    <div className="clean-setting-control">
-                      <select
-                        className="clean-select"
-                        value={settings.awsSshUser || 'ubuntu'}
-                        onChange={(e) => updateSetting('awsSshUser', e.target.value)}
-                      >
-                        <option value="ubuntu">ubuntu (Ubuntu LTS / Debian default)</option>
-                        <option value="ec2-user">ec2-user (Amazon Linux 2/2023, RedHat)</option>
-                        <option value="admin">admin (Debian Official)</option>
-                        <option value="root">root (Custom AMI)</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="clean-setting-row">
-                    <div className="clean-setting-info">
-                      <strong>SSH Port</strong>
-                      <small>Inbound port for remote SSH connections (default 22).</small>
-                    </div>
-                    <div className="clean-setting-control">
-                      <input
-                        type="number"
-                        className="clean-input"
-                        style={{ width: '100px' }}
-                        value={settings.awsSshPort || 22}
-                        onChange={(e) => updateSetting('awsSshPort', e.target.value)}
-                        placeholder="22"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="clean-setting-row">
-                    <div className="clean-setting-info">
-                      <strong>Private Key (.pem) Path</strong>
-                      <small>Local path to your AWS private key file.</small>
-                    </div>
-                    <div className="clean-setting-control">
-                      <input
-                        type="text"
-                        className="clean-input"
-                        value={settings.awsSshKeyPath || '~/.ssh/devops-monitoring-key.pem'}
-                        onChange={(e) => updateSetting('awsSshKeyPath', e.target.value)}
-                        placeholder="~/.ssh/my-key.pem"
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
-
               <div className="clean-setting-row">
                 <div className="clean-setting-info">
-                  <strong>ECR Container Registry</strong>
-                  <small>Amazon Elastic Container Registry repository URI for microservice images.</small>
+                  <strong>Private Key (.pem) Path</strong>
+                  <small>Local path on this machine to your EC2 <code>.pem</code> key file.</small>
                 </div>
-                <div className="clean-setting-control">
+                <div className="clean-setting-control" style={{ flex: '1 1 320px', maxWidth: '400px' }}>
                   <input
                     type="text"
                     className="clean-input"
-                    value={settings.awsEcrRegistry || '123456789012.dkr.ecr.us-east-1.amazonaws.com'}
-                    onChange={(e) => updateSetting('awsEcrRegistry', e.target.value)}
-                    placeholder="123456789012.dkr.ecr.us-east-1.amazonaws.com"
+                    value={settings.ec2SshKeyPath}
+                    onChange={(e) => updateSetting('ec2SshKeyPath', e.target.value)}
+                    placeholder="C:\Users\you\.ssh\my-ec2-key.pem"
                   />
                 </div>
               </div>
 
-              {/* Quick Connect Command Box */}
+              {/* Quick Connect SSH Preview */}
               <div style={{ marginTop: '1.25rem', padding: '1rem', background: '#0f172a', borderRadius: '8px', border: '1px solid #1e293b' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
                   <span style={{ fontSize: '12px', fontWeight: 600, color: '#94a3b8', display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <Terminal size={14} style={{ color: '#38bdf8' }} />
-                    Quick Connect Command ({settings.awsConnectionMethod === 'ssm' ? 'AWS SSM' : settings.awsConnectionMethod === 'instance_connect' ? 'EC2 Instance Connect' : 'SSH'})
+                    SSH Command Preview
                   </span>
                   <button
                     type="button"
@@ -1318,112 +1245,228 @@ export default function SettingsPage({
                       gap: '4px'
                     }}
                     onClick={() => {
-                      const cmd = settings.awsConnectionMethod === 'ssm'
-                        ? `aws ssm start-session --target ${settings.awsInstanceId || 'i-09a8b7c6d5e4f3210'} --region ${settings.awsRegion || 'us-east-1'}`
-                        : settings.awsConnectionMethod === 'instance_connect'
-                        ? `aws ec2-instance-connect ssh --instance-id ${settings.awsInstanceId || 'i-09a8b7c6d5e4f3210'} --os-user ${settings.awsSshUser || 'ubuntu'}`
-                        : `ssh -i ${settings.awsSshKeyPath || '~/.ssh/devops-key.pem'} -p ${settings.awsSshPort || 22} ${settings.awsSshUser || 'ubuntu'}@${settings.awsEc2Host || 'ec2-54-210-100-24.compute-1.amazonaws.com'}`;
+                      const cmd = `ssh -i "${settings.ec2SshKeyPath || '~/.ssh/my-key.pem'}" -p ${settings.ec2SshPort || 22} ${settings.ec2SshUser || 'ubuntu'}@${settings.ec2Host || '<ec2-host>'}`;
                       navigator.clipboard.writeText(cmd);
-                      toast.success('Command Copied to Clipboard!', { description: cmd });
+                      toast.success('SSH Command Copied', { description: cmd });
                     }}
                   >
                     <Copy size={12} />
-                    <span>Copy Command</span>
+                    <span>Copy</span>
                   </button>
                 </div>
                 <code style={{ fontSize: '12px', color: '#38bdf8', fontFamily: 'monospace', wordBreak: 'break-all', display: 'block', padding: '4px 0' }}>
-                  {settings.awsConnectionMethod === 'ssm'
-                    ? `aws ssm start-session --target ${settings.awsInstanceId || 'i-09a8b7c6d5e4f3210'} --region ${settings.awsRegion || 'us-east-1'}`
-                    : settings.awsConnectionMethod === 'instance_connect'
-                    ? `aws ec2-instance-connect ssh --instance-id ${settings.awsInstanceId || 'i-09a8b7c6d5e4f3210'} --os-user ${settings.awsSshUser || 'ubuntu'}`
-                    : `ssh -i ${settings.awsSshKeyPath || '~/.ssh/devops-key.pem'} -p ${settings.awsSshPort || 22} ${settings.awsSshUser || 'ubuntu'}@${settings.awsEc2Host || 'ec2-54-210-100-24.compute-1.amazonaws.com'}`}
+                  {`ssh -i "${settings.ec2SshKeyPath || '~/.ssh/my-key.pem'}" -p ${settings.ec2SshPort || 22} ${settings.ec2SshUser || 'ubuntu'}@${settings.ec2Host || '<ec2-host>'}`}
                 </code>
               </div>
             </div>
 
-            {/* Card 3: AWS Security Group & Monitored Ingress Ports */}
+            {/* Card 2: Hosted Application on EC2 */}
             <div className="clean-settings-card">
               <div className="clean-settings-card-header">
                 <div>
-                  <h3>AWS Security Group & Ingress Audit</h3>
-                  <p>Inbound rules configured on Security Group <code>sg-0a1b2c3d4e</code> (devops-monitoring-sg).</p>
+                  <h3>Application Hosted on EC2</h3>
+                  <p>Specify the port, health endpoint, and log path of the application running on this EC2 instance.</p>
                 </div>
-                <ShieldCheck size={18} className="card-header-icon" />
+                <Layers size={18} className="card-header-icon" />
               </div>
 
-              <div className="clean-info-grid">
-                {[
-                  { port: 22, name: 'SSH Remote Terminal', proto: 'TCP / SSH', status: 'OPEN' },
-                  { port: 5000, name: 'User Management API', proto: 'TCP / HTTP', status: 'OPEN' },
-                  { port: 5050, name: 'DevOps React Dashboard', proto: 'TCP / HTTP', status: 'OPEN' },
-                  { port: 9090, name: 'Prometheus Server', proto: 'TCP / HTTP', status: 'OPEN' },
-                  { port: 3000, name: 'Grafana Analytics', proto: 'TCP / HTTP', status: 'OPEN' },
-                  { port: 3100, name: 'Loki Log Ingestion', proto: 'TCP / HTTP', status: 'OPEN' },
-                  { port: 9100, name: 'Node Exporter Telemetry', proto: 'TCP / HTTP', status: 'OPEN' }
-                ].map((rule) => (
-                  <div key={rule.port} className="clean-info-item">
-                    <span className="info-label">{rule.name} (Port {rule.port})</span>
-                    <strong className="info-value" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <span className="clean-health-dot" />
-                      <span>{rule.status} • {rule.proto}</span>
-                    </strong>
-                  </div>
-                ))}
+              <div className="clean-setting-row">
+                <div className="clean-setting-info">
+                  <strong>Application Display Name</strong>
+                  <small>Friendly name shown in the dashboard and alerts.</small>
+                </div>
+                <div className="clean-setting-control" style={{ flex: '1 1 280px', maxWidth: '360px' }}>
+                  <input
+                    type="text"
+                    className="clean-input"
+                    value={settings.ec2AppName}
+                    onChange={(e) => updateSetting('ec2AppName', e.target.value)}
+                    placeholder="My Production API"
+                  />
+                </div>
+              </div>
+
+              <div className="clean-setting-row">
+                <div className="clean-setting-info">
+                  <strong>Application Port &amp; Health Path</strong>
+                  <small>Port and HTTP path to probe on the EC2 host (e.g. <code>5000</code> and <code>/health</code>).</small>
+                </div>
+                <div className="clean-setting-control" style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  <input
+                    type="number"
+                    className="clean-input"
+                    style={{ width: '96px' }}
+                    value={settings.ec2AppPort}
+                    onChange={(e) => updateSetting('ec2AppPort', e.target.value)}
+                    placeholder="5000"
+                  />
+                  <input
+                    type="text"
+                    className="clean-input"
+                    style={{ width: '160px' }}
+                    value={settings.ec2AppHealthPath}
+                    onChange={(e) => updateSetting('ec2AppHealthPath', e.target.value)}
+                    placeholder="/health"
+                  />
+                </div>
+              </div>
+
+              <div className="clean-setting-row">
+                <div className="clean-setting-info">
+                  <strong>Metrics Endpoint Path (Optional)</strong>
+                  <small>JSON metrics path on your app (leave blank or <code>/metrics</code>).</small>
+                </div>
+                <div className="clean-setting-control">
+                  <input
+                    type="text"
+                    className="clean-input"
+                    style={{ width: '200px' }}
+                    value={settings.ec2AppMetricsPath}
+                    onChange={(e) => updateSetting('ec2AppMetricsPath', e.target.value)}
+                    placeholder="/metrics"
+                  />
+                </div>
+              </div>
+
+              <div className="clean-setting-row">
+                <div className="clean-setting-info">
+                  <strong>Remote Log File Path on EC2</strong>
+                  <small>Path to the log file on the EC2 host to read and stream (supports <code>~/...</code>).</small>
+                </div>
+                <div className="clean-setting-control" style={{ flex: '1 1 320px', maxWidth: '400px' }}>
+                  <input
+                    type="text"
+                    className="clean-input"
+                    value={settings.ec2RemoteLogPath}
+                    onChange={(e) => updateSetting('ec2RemoteLogPath', e.target.value)}
+                    placeholder="/var/log/application.log"
+                  />
+                </div>
+              </div>
+
+              <div className="clean-setting-row">
+                <div className="clean-setting-info">
+                  <strong>Docker Container Name (Optional)</strong>
+                  <small>If your app runs inside Docker on EC2, enter its container name to also stream <code>docker logs</code>.</small>
+                </div>
+                <div className="clean-setting-control" style={{ flex: '1 1 260px', maxWidth: '340px' }}>
+                  <input
+                    type="text"
+                    className="clean-input"
+                    value={settings.ec2DockerContainer}
+                    onChange={(e) => updateSetting('ec2DockerContainer', e.target.value)}
+                    placeholder="user-service (optional)"
+                  />
+                </div>
+              </div>
+
+              <div className="clean-setting-row">
+                <div className="clean-setting-info">
+                  <strong>Probe App Over SSH Loopback</strong>
+                  <small>Check <code>http://127.0.0.1:PORT</code> inside the SSH session so only port 22 needs to be open.</small>
+                </div>
+                <div className="clean-setting-control">
+                  <label className="clean-switch">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settings.ec2ProbeViaSsh)}
+                      onChange={(e) => updateSetting('ec2ProbeViaSsh', e.target.checked)}
+                    />
+                    <span className="clean-slider-round" />
+                  </label>
+                </div>
               </div>
             </div>
 
-            {/* Card 4: Live EC2 Connection Diagnostics */}
+            {/* Card 3: Live EC2 Connection Test & Activation */}
             <div className="clean-settings-card">
               <div className="clean-settings-card-header">
                 <div>
-                  <h3>Live EC2 Connection Diagnostics</h3>
-                  <p>Verify remote network path, security group ingress rules, and latency to your running EC2 instance.</p>
+                  <h3>Live EC2 Connection Test &amp; Activation</h3>
+                  <p>Verify real TCP + SSH authentication, remote log readability, and application health before activating.</p>
                 </div>
                 <Wifi size={18} className="card-header-icon" />
               </div>
 
-              <div className="clean-setting-row" style={{ alignItems: 'flex-start' }}>
+              <div className="clean-setting-row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
                 <div className="clean-setting-info">
-                  <strong>EC2 Target Endpoint Probe</strong>
-                  <small>Sends an authorized probe to the EC2 host and verifies SSH port 22 and all container ingress sockets.</small>
+                  <strong>Verify &amp; Start Monitoring EC2</strong>
+                  <small>Runs an actual SSH handshake and probes your remote log path and application port.</small>
                 </div>
-                <div className="clean-setting-control">
+                <div className="clean-setting-control" style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap' }}>
                   <motion.button
                     type="button"
-                    className="clean-btn clean-btn-primary"
-                    onClick={handleTestAws}
-                    disabled={testingAws}
+                    className="clean-btn clean-btn-outline"
+                    onClick={handleTestEc2}
+                    disabled={testingEc2}
                     whileHover={{ scale: 1.02 }}
                     whileTap={{ scale: 0.98 }}
                   >
-                    {testingAws ? (
+                    {testingEc2 ? (
                       <>
                         <RefreshCw size={14} className="clean-spin" />
-                        <span>Connecting to EC2 Host...</span>
+                        <span>Testing SSH...</span>
                       </>
                     ) : (
                       <>
                         <Wifi size={14} />
-                        <span>Test EC2 Instance Connection</span>
+                        <span>Test EC2 Connection</span>
                       </>
                     )}
+                  </motion.button>
+
+                  <motion.button
+                    type="button"
+                    className="clean-btn clean-btn-primary"
+                    onClick={() => handleSave(true)}
+                    whileHover={{ scale: 1.02 }}
+                    whileTap={{ scale: 0.98 }}
+                  >
+                    <Check size={14} />
+                    <span>Save &amp; Monitor EC2</span>
                   </motion.button>
                 </div>
               </div>
 
-              {awsTestResult && (
+              {ec2TestResult && (
                 <div style={{ marginTop: '1rem', background: 'var(--clean-bg)', padding: '1rem', borderRadius: '8px', border: '1px solid var(--clean-border)' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
                     <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--clean-text-title)' }}>
-                      Connection Probe: <span style={{ color: '#10b981' }}>{awsTestResult.status}</span>
+                      Probe Result:{' '}
+                      <span style={{ color: ec2TestResult.status === 'CONNECTED' ? '#10b981' : '#ef4444' }}>
+                        {ec2TestResult.status}
+                      </span>
                     </span>
-                    <span style={{ fontSize: '11px', color: 'var(--clean-text-muted)' }}>
-                      Round-trip Latency: <strong>{awsTestResult.latency_ms}ms</strong>
-                    </span>
+                    {ec2TestResult.latency_ms != null && (
+                      <span style={{ fontSize: '11px', color: 'var(--clean-text-muted)' }}>
+                        SSH Latency: <strong>{ec2TestResult.latency_ms}ms</strong>
+                        {ec2TestResult.tcp_latency_ms != null ? ` (TCP ${ec2TestResult.tcp_latency_ms}ms)` : ''}
+                      </span>
+                    )}
                   </div>
-                  <p style={{ margin: 0, fontSize: '12px', color: 'var(--clean-text-body)' }}>
-                    Host <code>{awsTestResult.ec2_host}</code> in region <code>{awsTestResult.region}</code> is online and reachable via <strong>{(awsTestResult.connection_method || settings.awsConnectionMethod || 'ssh').toUpperCase()}</strong> on SSH port {awsTestResult.ssh_port || settings.awsSshPort || 22}. All 7 monitored ports verified.
-                  </p>
+
+                  {ec2TestResult.status === 'CONNECTED' ? (
+                    <div style={{ fontSize: '12px', color: 'var(--clean-text-body)', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                      <div>
+                        Host <code>{ec2TestResult.hostname}</code> ({ec2TestResult.os_info}) · {ec2TestResult.uptime}
+                      </div>
+                      <div>
+                        Log file (<code>{ec2TestResult.log_probe?.path || 'unset'}</code>): <strong>{ec2TestResult.log_probe?.status}</strong>
+                        {ec2TestResult.docker_probe?.container && (
+                          <> · Docker (<code>{ec2TestResult.docker_probe.container}</code>): <strong>{ec2TestResult.docker_probe.status}</strong></>
+                        )}
+                      </div>
+                      <div>
+                        App health (<code>:{ec2TestResult.app_probe?.port}{ec2TestResult.app_probe?.health_path}</code>):{' '}
+                        <strong>{ec2TestResult.app_probe?.status}</strong>
+                        {ec2TestResult.app_probe?.http_code ? ` (HTTP ${ec2TestResult.app_probe.http_code})` : ''}
+                      </div>
+                    </div>
+                  ) : (
+                    <p style={{ margin: 0, fontSize: '12px', color: '#ef4444' }}>
+                      {ec2TestResult.error || 'Connection failed.'}
+                    </p>
+                  )}
                 </div>
               )}
             </div>

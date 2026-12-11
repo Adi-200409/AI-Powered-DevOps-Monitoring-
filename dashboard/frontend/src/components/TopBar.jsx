@@ -22,8 +22,9 @@ export default function TopBar({
   onNavigate,
   isRefreshing,
   onRefresh,
-  onSimulate,
   backendConnected = false,
+  ec2Config,
+  metrics,
   lastUpdated,
   activeAlertCount = 0,
   theme = 'light',
@@ -35,13 +36,6 @@ export default function TopBar({
   const updatedAt = lastUpdated instanceof Date && !Number.isNaN(lastUpdated.getTime())
     ? lastUpdated.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
     : 'Live';
-
-  const handleSimulateClick = (type = 'db_error') => {
-    onSimulate?.(type);
-    toast.warning('Fault Simulation Injected', {
-      description: 'Simulating PostgreSQL connection drop. Telemetry daemon analyzing...'
-    });
-  };
 
   const handleRefreshClick = () => {
     onRefresh?.();
@@ -55,10 +49,8 @@ export default function TopBar({
     { id: 'monitoring', title: 'Live Metrics' },
     { id: 'logs', title: 'Log Explorer' },
     { id: 'services', title: 'Services & Apps' },
-    { id: 'ai', title: 'AI Troubleshooter', badge: 'AI Copilot' },
+    { id: 'copilot', title: 'Interactive SRE Copilot', badge: 'AI Copilot' },
     { id: 'incidents', title: 'Incident Registry' },
-    { id: 'alerts', title: 'Alerts & Slack' },
-    { id: 'cicd', title: 'CI/CD Pipelines' },
     { id: 'reporting', title: 'Reports & SLAs' },
     { id: 'settings', title: 'System Settings' }
   ];
@@ -80,10 +72,22 @@ export default function TopBar({
         )}
 
         <div className="modern-breadcrumb">
-          <span className="modern-breadcrumb-env" title="Target Infrastructure">
+          <button
+            type="button"
+            className="modern-breadcrumb-env"
+            onClick={() => onNavigate?.('settings')}
+            title="Configure EC2 SSH Connection"
+            style={{ border: 'none', cursor: 'pointer', background: 'transparent' }}
+          >
             <span className="ds-live-pulse" />
-            <span>AWS EC2 Cluster</span>
-          </span>
+            <span>
+              {ec2Config?.active
+                ? `EC2: ${ec2Config.ec2_host}`
+                : metrics?.ec2?.connected
+                  ? `EC2: ${metrics.ec2.host}`
+                  : 'Local Host · Connect EC2'}
+            </span>
+          </button>
           <span className="modern-breadcrumb-sep">/</span>
           
           <div style={{ position: 'relative' }}>
@@ -153,19 +157,6 @@ export default function TopBar({
 
       {/* Right TopBar Actions: Telemetry Connection, Simulator, Refresh, Theme */}
       <div className="modern-topbar-right">
-        {/* Quick shortcut to AI Troubleshooter */}
-        <motion.button
-          type="button"
-          className={`ds-btn ds-btn-sm ${activeNavTab === 'ai' ? 'ds-btn-primary' : 'ds-btn-secondary'}`}
-          onClick={() => onNavigate?.('ai')}
-          whileHover={{ scale: 1.02 }}
-          whileTap={{ scale: 0.98 }}
-          title="Open AI Diagnostic Copilot"
-        >
-          <Sparkles size={13} color={activeNavTab === 'ai' ? '#ffffff' : 'var(--color-purple)'} />
-          <span>AI Troubleshooter</span>
-        </motion.button>
-
         {/* Quick shortcut to Alerts */}
         <motion.button
           type="button"
@@ -214,20 +205,6 @@ export default function TopBar({
             {updatedAt}
           </span>
         </div>
-
-        {/* Fault Simulator Trigger */}
-        <motion.button
-          type="button"
-          className="ds-btn ds-btn-secondary ds-btn-sm"
-          onClick={() => handleSimulateClick('db_error')}
-          whileHover={{ scale: 1.02 }}
-          whileTap={{ scale: 0.98 }}
-          title="Simulate PostgreSQL DB Connection Failure"
-          style={{ color: 'var(--color-warning-text)' }}
-        >
-          <Zap size={13} color="var(--color-warning)" />
-          <span>Inject Fault</span>
-        </motion.button>
 
         {/* Telemetry Manual Refresh */}
         <motion.button

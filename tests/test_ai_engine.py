@@ -140,41 +140,59 @@ def test_incident_chat_endpoint():
     assert "connection" in ans_fix["answer"].lower() or "pool" in ans_fix["answer"].lower()
 
 
-def test_aws_configuration_endpoints():
-    """Verify GET, POST /api/settings/aws, and POST /api/settings/aws/test."""
-    # Test GET AWS config
-    res_get = client.get("/api/settings/aws")
+def test_ec2_configuration_and_probe_endpoints(tmp_path, monkeypatch):
+    """Verify GET/POST /api/ec2/config, /api/ec2/test, and /api/ec2/disconnect (EC2-only)."""
+    import dashboard.app as dash_app
+    from monitoring.ec2_connector import EC2Connector
+
+    test_connector = EC2Connector(config_path=str(tmp_path / "ec2_config.json"))
+    monkeypatch.setattr(dash_app, "ec2_connector", test_connector)
+
+    # Initial state should be local mode with EC2-only fields (no ECR/S3/IAM)
+    res_get = client.get("/api/ec2/config")
     assert res_get.status_code == 200
     data = res_get.json()
-    assert "region" in data
-    assert "account_id" in data
     assert "ec2_host" in data
-    assert "instance_id" in data
+    assert "ssh_user" in data
+    assert "ssh_key_path" in data
+    assert "app_port" in data
+    assert "account_id" not in data
+    assert "ecr_registry_url" not in data
+    assert "s3_backup_bucket" not in data
 
-    # Test POST update AWS config
+    # Update EC2 config
     payload = {
-        "region": "us-east-1",
-        "account_id": "987654321098",
-        "ec2_host": "ec2-54-210-100-24.compute-1.amazonaws.com",
-        "instance_id": "i-0123456789abcdef0",
-        "connection_method": "ssh",
+        "enabled": True,
+        "ec2_host": "54.210.100.24",
         "ssh_user": "ubuntu",
         "ssh_port": 22,
-        "ssh_key_path": "~/.ssh/devops-key.pem",
-        "ecr_registry_url": "987654321098.dkr.ecr.us-east-1.amazonaws.com",
-        "auth_method": "instance_profile",
-        "s3_backup_bucket": "my-devops-telemetry-bucket"
+        "ssh_key_path": "",
+        "app_name": "Orders API",
+        "app_port": 8000,
+        "app_health_path": "/healthz",
+        "app_metrics_path": "/metrics",
+        "remote_log_path": "/var/log/orders.log",
+        "docker_container": "",
+        "probe_via_ssh": True,
     }
-    res_post = client.post("/api/settings/aws", json=payload)
+    res_post = client.post("/api/ec2/config", json=payload)
     assert res_post.status_code == 200
     updated = res_post.json()
-    assert updated["account_id"] == "987654321098"
-    assert updated["instance_id"] == "i-0123456789abcdef0"
+    assert updated["ec2_host"] == "54.210.100.24"
+    assert updated["app_name"] == "Orders API"
+    assert updated["app_port"] == 8000
+    assert updated["active"] is True
 
-    # Test POST AWS connection test
-    res_test = client.post("/api/settings/aws/test")
-    assert res_test.status_code == 200
-    test_data = res_test.json()
-    assert test_data["status"] == "CONNECTED"
-    assert "latency_ms" in test_data
-    assert len(test_data["inbound_ports"]) >= 6
+    # Test real failure reporting when key path does not exist
+    res_bad = client.post(
+        "/api/ec2/test",
+        json={**payload, "ssh_key_path": str(tmp_path / "missing.pem")},
+    )
+    assert res_bad.status_code == 200
+    assert res_bad.json()["status"] == "ERROR"
+    assert "not found" in res_bad.json()["error"].lower()
+
+    # Disconnect reverts to local mode
+    res_disc = client.post("/api/ec2/disconnect")
+    assert res_disc.status_code == 200
+    assert res_disc.json()["active"] is False

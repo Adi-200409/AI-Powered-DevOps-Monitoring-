@@ -4,6 +4,7 @@
   "private": true,
   "description": "AI-Powered DevOps Monitoring Dashboard and Telemetry Engine",
   "scripts": {
+    "backend": "python run_backend.py",
     "dev": "npm --prefix dashboard/frontend run dev",
     "build": "npm --prefix dashboard/frontend run build",
     "preview": "npm --prefix dashboard/frontend run preview"

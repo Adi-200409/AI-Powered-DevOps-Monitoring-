@@ -353,9 +353,11 @@ export default function LiveMonitoringPanel({
           <div className="ops-toolbar-sep" />
           <div className="ops-host-badge">
             <Server size={14} className="ops-host-icon" />
-            <span className="ops-host-name">EC2-1 (App) &amp; EC2-2 (DevOps)</span>
+            <span className="ops-host-name">
+              {metrics?.ec2?.enabled ? `EC2: ${metrics.ec2.host}` : (metrics?.host?.name || 'Local Host')}
+            </span>
             <span className="ops-host-sep">·</span>
-            <span className="ops-host-platform">Cluster Node Telemetry</span>
+            <span className="ops-host-platform">{metrics?.host?.platform || 'Host Telemetry'}</span>
           </div>
         </div>
 

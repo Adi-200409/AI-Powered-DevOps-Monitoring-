@@ -416,8 +416,6 @@ def test_dashboard_api_routes():
         get_metrics,
         get_logs,
         get_incidents,
-        get_deployments,
-        simulate_error
     )
 
     # System status probe
@@ -438,30 +436,3 @@ def test_dashboard_api_routes():
     res_incidents = get_incidents()
     assert "incidents" in res_incidents
     assert "count" in res_incidents
-
-    # CI/CD Deployments
-    res_deployments = get_deployments()
-    assert "deployments" in res_deployments
-    assert isinstance(res_deployments["deployments"], list)
-
-    # Jenkins Deployment Webhook Integration
-    from dashboard.app import receive_jenkins_deployment
-    fake_payload = {
-        "build_number": 999,
-        "job_name": "ai-devops-pipeline",
-        "branch": "main",
-        "commit": "abc1234",
-        "status": "SUCCESS",
-        "duration": "45s",
-        "stages": [{"name": "Checkout", "status": "SUCCESS"}]
-    }
-    webhook_res = receive_jenkins_deployment(fake_payload, authorization=None)
-    assert webhook_res["status"] == "recorded"
-    assert webhook_res["build_number"] == 999
-
-    updated_deps = get_deployments()
-    assert any(d.get("build_number") == 999 for d in updated_deps["deployments"])
-
-    # Error simulation endpoint
-    res_sim = simulate_error(error_type="db")
-    assert "status" in res_sim

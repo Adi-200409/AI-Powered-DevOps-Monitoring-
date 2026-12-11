@@ -47,10 +47,19 @@ export default function OverviewPage({
   theme = 'light',
   onToggleTheme
 }) {
-  const cpuPercent = Number.isFinite(metrics?.cpu?.percent) && metrics.cpu.percent > 0 ? metrics.cpu.percent : 45;
-  const memPercent = Number.isFinite(metrics?.memory?.percent) && metrics.memory.percent > 0 ? metrics.memory.percent : 67;
-  const diskPercent = Number.isFinite(metrics?.disk?.percent) && metrics.disk.percent > 0 ? metrics.disk.percent : 23;
-  const netMbps = Number.isFinite(metrics?.network?.mb_per_sec) && metrics.network.mb_per_sec > 0 ? metrics.network.mb_per_sec : 12;
+  const cpuPercent = Number.isFinite(metrics?.cpu?.percent) ? metrics.cpu.percent : null;
+  const memPercent = Number.isFinite(metrics?.memory?.percent) ? metrics.memory.percent : null;
+  const diskPercent = Number.isFinite(metrics?.disk?.percent) ? metrics.disk.percent : null;
+  const rxRate = metrics?.network?.bytes_received_per_second;
+  const txRate = metrics?.network?.bytes_sent_per_second;
+  const totalNetBps = Number.isFinite(rxRate) || Number.isFinite(txRate)
+    ? (Number(rxRate) || 0) + (Number(txRate) || 0)
+    : null;
+  const netDisplay = totalNetBps !== null
+    ? totalNetBps >= 1024 * 1024
+      ? `${(totalNetBps / (1024 * 1024)).toFixed(2)} MB/s`
+      : `${(totalNetBps / 1024).toFixed(1)} KB/s`
+    : '—';
 
   const handleRefreshClick = () => {
     onRefresh?.();
@@ -63,39 +72,39 @@ export default function OverviewPage({
     {
       id: 'cpu',
       title: 'CPU Utilization',
-      value: `${cpuPercent.toFixed(1)}%`,
-      subtext: '4 vCPUs allocated',
-      detail: cpuPercent > 80 ? 'Elevated load' : 'Nominal operating range',
+      value: cpuPercent !== null ? `${cpuPercent.toFixed(1)}%` : '—',
+      subtext: metrics?.cpu?.cores ? `${metrics.cpu.cores} vCPUs allocated` : 'Awaiting sample',
+      detail: cpuPercent === null ? 'Collector unavailable' : cpuPercent > 80 ? 'Elevated load' : 'Nominal operating range',
       icon: Cpu,
       wrapClass: 'is-blue',
-      level: cpuPercent > 80 ? 'warning' : 'healthy'
+      level: cpuPercent !== null && cpuPercent > 80 ? 'warning' : 'healthy'
     },
     {
       id: 'mem',
       title: 'Memory Consumption',
-      value: `${memPercent.toFixed(1)}%`,
-      subtext: '10.7 GB of 16 GB used',
-      detail: memPercent > 85 ? 'Memory saturation' : 'Buffer headroom available',
+      value: memPercent !== null ? `${memPercent.toFixed(1)}%` : '—',
+      subtext: metrics?.memory?.used_gb != null ? `${metrics.memory.used_gb} GB of ${metrics.memory.total_gb} GB used` : 'Awaiting sample',
+      detail: memPercent === null ? 'Collector unavailable' : memPercent > 85 ? 'Memory saturation' : 'Buffer headroom available',
       icon: HardDrive,
       wrapClass: 'is-green',
-      level: memPercent > 85 ? 'warning' : 'healthy'
+      level: memPercent !== null && memPercent > 85 ? 'warning' : 'healthy'
     },
     {
       id: 'disk',
       title: 'Disk Storage',
-      value: `${diskPercent.toFixed(1)}%`,
-      subtext: '58 GB of 250 GB',
-      detail: 'Root filesystem /dev/xvda1',
+      value: diskPercent !== null ? `${diskPercent.toFixed(1)}%` : '—',
+      subtext: metrics?.disk?.used_gb != null ? `${metrics.disk.used_gb} GB of ${metrics.disk.total_gb} GB` : 'Awaiting sample',
+      detail: metrics?.ec2?.enabled ? `EC2 Root (${metrics.ec2.host})` : 'Local root filesystem',
       icon: Database,
       wrapClass: 'is-amber',
-      level: diskPercent > 90 ? 'critical' : 'healthy'
+      level: diskPercent !== null && diskPercent > 90 ? 'critical' : 'healthy'
     },
     {
       id: 'net',
       title: 'Network Throughput',
-      value: `${netMbps.toFixed(1)} MB/s`,
-      subtext: 'eth0 egress & ingress',
-      detail: '0 dropped packets in window',
+      value: netDisplay,
+      subtext: metrics?.ec2?.enabled ? `EC2 ${metrics.ec2.host} Rx+Tx` : 'Host Rx+Tx throughput',
+      detail: totalNetBps !== null ? 'Live interface rate' : 'Collecting baseline sample',
       icon: Network,
       wrapClass: 'is-purple',
       level: 'healthy'
@@ -122,11 +131,10 @@ export default function OverviewPage({
       }
       if (points.length >= 2) return points;
     }
+    const safeCpu = cpuPercent ?? 0;
+    const safeMem = memPercent ?? 0;
     return [
-      { time: '10:00', cpu: Math.max(10, Math.round(cpuPercent - 5)), memory: Math.max(10, Math.round(memPercent - 4)) },
-      { time: '12:00', cpu: Math.round(cpuPercent), memory: Math.round(memPercent) },
-      { time: '14:00', cpu: Math.min(95, Math.round(cpuPercent + 3)), memory: Math.round(memPercent) },
-      { time: '16:00', cpu: Math.round(cpuPercent), memory: Math.round(memPercent) }
+      { time: 'Now', cpu: Math.round(safeCpu), memory: Math.round(safeMem) }
     ];
   }, [metricsHistory, cpuPercent, memPercent]);
 
@@ -143,17 +151,14 @@ export default function OverviewPage({
             : `${i}m`;
           points.push({
             time: timeStr,
-            disk: Math.round(item.disk_percent || diskPercent)
+            disk: Math.round(item.disk_percent || diskPercent || 0)
           });
         }
       }
       if (points.length >= 2) return points;
     }
     return [
-      { time: '10:00', disk: Math.round(diskPercent) },
-      { time: '12:00', disk: Math.round(diskPercent) },
-      { time: '14:00', disk: Math.round(diskPercent) },
-      { time: '16:00', disk: Math.round(diskPercent) }
+      { time: 'Now', disk: Math.round(diskPercent ?? 0) }
     ];
   }, [metricsHistory, diskPercent]);
 
@@ -255,151 +260,11 @@ export default function OverviewPage({
 
                 <div className="ds-kpi-footer">
                   <span>{kpi.subtext}</span>
-                  <StatusBadge status={kpi.level} label={kpi.detail} size="sm" />
                 </div>
               </motion.div>
             );
           })
         )}
-      </div>
-
-      {/* Row 2: Telemetry Charts */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: '1.25rem' }}>
-        {/* System Performance (CPU & Memory) */}
-        <div className="ds-card">
-          <div className="ds-card-header">
-            <div>
-              <h3 className="ds-card-title">
-                <Activity size={16} color="var(--accent-primary)" />
-                <span>Compute Telemetry</span>
-              </h3>
-              <p className="ds-card-subtitle">CPU & RAM allocation over the active sample window</p>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', fontSize: '11.5px', color: 'var(--text-muted)' }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#3b82f6' }} />
-                CPU %
-              </span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#10b981' }} />
-                RAM %
-              </span>
-            </div>
-          </div>
-
-          <div className="ds-card-body" style={{ height: '240px', padding: '1rem 0.5rem 0.5rem 0' }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={performanceData} margin={{ top: 10, right: 20, left: -15, bottom: 0 }}>
-                <CartesianGrid stroke="var(--chart-grid)" vertical={false} />
-                <XAxis
-                  dataKey="time"
-                  stroke="var(--chart-axis)"
-                  tick={{ fontSize: 11, fill: 'var(--chart-axis)' }}
-                  axisLine={{ stroke: 'var(--border-subtle)' }}
-                  tickLine={false}
-                />
-                <YAxis
-                  domain={[0, 100]}
-                  ticks={[0, 25, 50, 75, 100]}
-                  stroke="var(--chart-axis)"
-                  tick={{ fontSize: 11, fill: 'var(--chart-axis)' }}
-                  axisLine={{ stroke: 'var(--border-subtle)' }}
-                  tickLine={false}
-                />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: 'var(--chart-tooltip-bg)',
-                    border: '1px solid var(--chart-tooltip-border)',
-                    borderRadius: '8px',
-                    fontSize: '12px',
-                    boxShadow: 'var(--shadow-dropdown)',
-                    color: 'var(--text-primary)'
-                  }}
-                  itemStyle={{ color: 'var(--text-primary)' }}
-                />
-                <Line
-                  type="monotone"
-                  dataKey="memory"
-                  stroke="#10b981"
-                  strokeWidth={2}
-                  dot={{ r: 3, fill: 'var(--bg-surface)', stroke: '#10b981', strokeWidth: 2 }}
-                  activeDot={{ r: 5 }}
-                />
-                <Line
-                  type="monotone"
-                  dataKey="cpu"
-                  stroke="#3b82f6"
-                  strokeWidth={2}
-                  dot={{ r: 3, fill: 'var(--bg-surface)', stroke: '#3b82f6', strokeWidth: 2 }}
-                  activeDot={{ r: 5 }}
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        {/* Disk Usage Trend */}
-        <div className="ds-card">
-          <div className="ds-card-header">
-            <div>
-              <h3 className="ds-card-title">
-                <Database size={16} color="var(--color-warning)" />
-                <span>Storage Utilization</span>
-              </h3>
-              <p className="ds-card-subtitle">EBS volume consumption trend</p>
-            </div>
-            <span className="ds-badge ds-badge-neutral" style={{ fontSize: '11px' }}>
-              Root: 250 GB
-            </span>
-          </div>
-
-          <div className="ds-card-body" style={{ height: '240px', padding: '1rem 0.5rem 0.5rem 0' }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={diskData} margin={{ top: 10, right: 20, left: -15, bottom: 0 }}>
-                <defs>
-                  <linearGradient id="modernAmberGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#f59e0b" stopOpacity={0.4} />
-                    <stop offset="95%" stopColor="#f59e0b" stopOpacity={0.02} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid stroke="var(--chart-grid)" vertical={false} />
-                <XAxis
-                  dataKey="time"
-                  stroke="var(--chart-axis)"
-                  tick={{ fontSize: 11, fill: 'var(--chart-axis)' }}
-                  axisLine={{ stroke: 'var(--border-subtle)' }}
-                  tickLine={false}
-                />
-                <YAxis
-                  domain={[0, 100]}
-                  ticks={[0, 25, 50, 75, 100]}
-                  stroke="var(--chart-axis)"
-                  tick={{ fontSize: 11, fill: 'var(--chart-axis)' }}
-                  axisLine={{ stroke: 'var(--border-subtle)' }}
-                  tickLine={false}
-                />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: 'var(--chart-tooltip-bg)',
-                    border: '1px solid var(--chart-tooltip-border)',
-                    borderRadius: '8px',
-                    fontSize: '12px',
-                    boxShadow: 'var(--shadow-dropdown)',
-                    color: 'var(--text-primary)'
-                  }}
-                  itemStyle={{ color: 'var(--text-primary)' }}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="disk"
-                  stroke="#f59e0b"
-                  strokeWidth={2}
-                  fill="url(#modernAmberGrad)"
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
       </div>
 
       {/* Row 3: Recent Alerts, Quick Operations, Core Services */}
@@ -416,7 +281,7 @@ export default function OverviewPage({
             <button
               type="button"
               className="ds-btn ds-btn-ghost ds-btn-sm"
-              onClick={() => onNavigate?.('alerts')}
+              onClick={() => onNavigate?.('incidents')}
             >
               <span>View All</span>
               <ArrowRight size={12} />
@@ -429,7 +294,7 @@ export default function OverviewPage({
                 {displayAlerts.map((alert) => (
                   <div
                     key={alert.id}
-                    onClick={() => onNavigate?.('alerts')}
+                    onClick={() => onNavigate?.('incidents')}
                     style={{
                       display: 'flex',
                       alignItems: 'center',

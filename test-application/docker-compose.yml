@@ -1,0 +1,99 @@
+version: '3.8'
+
+services:
+  # =====================================================================
+  # 1. Database: PostgreSQL 15
+  # =====================================================================
+  ecommerce-db:
+    image: postgres:15-alpine
+    container_name: ecommerce-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_password}
+      POSTGRES_DB: ${POSTGRES_DB:-ecommerce}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-ecommerce}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    mem_limit: 512m
+    cpus: 1.0
+    networks:
+      - ecommerce-net
+
+  # =====================================================================
+  # 2. Backend: FastAPI + SQLAlchemy + Prometheus Instrumentator
+  # =====================================================================
+  ecommerce-backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: ecommerce-backend
+    restart: unless-stopped
+    depends_on:
+      ecommerce-db:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: ${SERVICE_NAME:-ecommerce-backend}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres_password}@ecommerce-db:5432/${POSTGRES_DB:-ecommerce}
+      PORT: 8000
+      HOST: 0.0.0.0
+      CORS_ORIGINS: "*"
+    ports:
+      # Expose port 8000 directly for Prometheus scraper & external test probes
+      - "${BACKEND_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # Memory and CPU limits ensure cAdvisor monitors realistic resource exhaustion
+    # and prevents OOM from crashing small AWS EC2 host nodes (e.g. t3.micro/t3.small)
+    mem_limit: 512m
+    cpus: 1.0
+    networks:
+      - ecommerce-net
+
+  # =====================================================================
+  # 3. Frontend: React (Vite) + Tailwind CSS + Nginx Reverse Proxy
+  # =====================================================================
+  ecommerce-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: ecommerce-frontend
+    restart: unless-stopped
+    depends_on:
+      ecommerce-backend:
+        condition: service_started
+    ports:
+      # Expose on host port 80 (or custom configured port)
+      - "${FRONTEND_PORT:-80}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    mem_limit: 256m
+    cpus: 0.5
+    networks:
+      - ecommerce-net
+
+volumes:
+  postgres_data:
+    name: ecommerce_postgres_data
+
+networks:
+  ecommerce-net:
+    name: ecommerce-network
+    driver: bridge

@@ -35,11 +35,9 @@ import {
   Cell,
   CartesianGrid
 } from 'recharts';
-import AiTriagePanel from './AiTriagePanel';
+import SreCopilotPage from './SreCopilotPage';
 import LiveMonitoringPanel from './LiveMonitoringPanel';
 import LogTerminal from './LogTerminal';
-import PipelineHistory from './PipelineHistory';
-import SlackNotificationPanel from './SlackNotificationPanel';
 import SettingsPage from './SettingsPage';
 import StatusBadge from './common/StatusBadge';
 import EmptyState from './common/EmptyState';
@@ -48,11 +46,8 @@ const descriptions = {
   monitoring: 'Live host resource telemetry, cAdvisor container metrics, and historical trend analysis.',
   logs: 'Search, filter, inspect, and stream records returned by the application log collector.',
   incidents: 'Comprehensive incident registry, lifecycle status tracking, and direct diagnostic navigation.',
-  ai: 'AI diagnostic copilot powered by Groq LLaMA 3.3 70B for automated triage and remediation steps.',
-  cicd: 'Inspect Jenkins 7-Stage CI/CD pipeline build histories and deployment breakdowns.',
+  copilot: 'Interactive SRE Copilot for incident Q&A, log queries, and step-by-step remediation guidance.',
   services: 'Health checks exposed by the application, PostgreSQL database, and monitoring API.',
-  alerts: 'Notification delivery status, alerting rules, and simulated Slack Block Kit dispatch payloads.',
-  notifications: 'Notification delivery status, alerting rules, and simulated Slack Block Kit dispatch payloads.',
   reporting: 'Service reliability metrics, SLA compliance, incident distribution, and log volume analytics.',
   settings: 'Configure local polling behavior and verify monitoring backend connectivity.'
 };
@@ -82,7 +77,7 @@ function MetricTile({ label, reading, detail, Icon }) {
   );
 }
 
-function IncidentTable({ incidents, selectedId, onSelect }) {
+function IncidentTable({ incidents, selectedId, onSelect, onNavigate }) {
   return incidents.length ? (
     <div className="ds-table-wrap">
       <table className="ds-table">
@@ -92,7 +87,7 @@ function IncidentTable({ incidents, selectedId, onSelect }) {
             <th>Incident Summary</th>
             <th>Service Target</th>
             <th>Timestamp</th>
-            <th>ChatOps Delivery</th>
+            <th>Resolution</th>
           </tr>
         </thead>
         <tbody>
@@ -100,43 +95,113 @@ function IncidentTable({ incidents, selectedId, onSelect }) {
             const isCrit = String(incident.level || '').toUpperCase() === 'CRITICAL';
             const isSelected = selectedId === incident.id;
             return (
-              <tr
-                key={incident.id}
-                className={isSelected ? 'is-selected' : ''}
-                style={{ cursor: 'pointer' }}
-                tabIndex={0}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault();
-                    onSelect(incident.id);
-                  }
-                }}
-                onClick={() => onSelect(incident.id)}
-              >
-                <td>
-                  <StatusBadge
-                    status={isCrit ? 'critical' : 'warning'}
-                    label={incident.level || 'ERROR'}
-                    size="sm"
-                  />
-                </td>
-                <td style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
-                  {incident.error_message || 'Incident details unavailable'}
-                </td>
-                <td>
-                  <code className="ds-code">{incident.container || '—'}</code>
-                </td>
-                <td style={{ whiteSpace: 'nowrap', fontFamily: 'var(--font-mono)', fontSize: '11.5px' }}>
-                  {incident.timestamp || '—'}
-                </td>
-                <td>
-                  {incident.slack_delivered ? (
-                    <StatusBadge status="healthy" label="Delivered" size="sm" />
-                  ) : (
-                    <StatusBadge status="neutral" label="Standby" size="sm" />
-                  )}
-                </td>
-              </tr>
+              <React.Fragment key={incident.id}>
+                <tr
+                  className={isSelected ? 'is-selected' : ''}
+                  style={{ cursor: 'pointer' }}
+                  tabIndex={0}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      onSelect(incident.id);
+                    }
+                  }}
+                  onClick={() => onSelect(incident.id)}
+                >
+                  <td>
+                    <StatusBadge
+                      status={isCrit ? 'critical' : 'warning'}
+                      label={incident.level || 'ERROR'}
+                      size="sm"
+                    />
+                  </td>
+                  <td style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
+                    {incident.error_message || 'Incident details unavailable'}
+                  </td>
+                  <td>
+                    <code className="ds-code">{incident.container || '—'}</code>
+                  </td>
+                  <td style={{ whiteSpace: 'nowrap', fontFamily: 'var(--font-mono)', fontSize: '11.5px' }}>
+                    {incident.timestamp || '—'}
+                  </td>
+                  <td>
+                    <StatusBadge
+                      status={incident.resolution_state ? 'healthy' : 'neutral'}
+                      label={incident.resolution_state || 'Open'}
+                      size="sm"
+                    />
+                  </td>
+                </tr>
+                {isSelected && (
+                  <tr>
+                    <td colSpan={5} style={{ padding: '1rem 1.25rem', backgroundColor: 'var(--bg-surface-subtle)', borderBottom: '1px solid var(--border-default)' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '0.85rem' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                          <Sparkles size={15} color="var(--color-purple)" />
+                          <strong style={{ fontSize: '13.5px', color: 'var(--text-primary)' }}>
+                            {incident.id}
+                          </strong>
+                          <span className="ds-badge ds-badge-neutral" style={{ fontSize: '11px' }}>
+                            {incident.occurrence_count || 1} occurrence(s)
+                          </span>
+                          {incident.ai_diagnosis?.confidence != null && (
+                            <span className="ds-badge ds-badge-purple" style={{ fontSize: '11px' }}>
+                              {Number(incident.ai_diagnosis.confidence).toFixed(1)}% AI Confidence
+                            </span>
+                          )}
+                          <code className="ds-code" style={{ fontSize: '11px' }}>
+                            {incident.code_context?.potential_code_location || (incident.code_context?.file ? `${incident.code_context.file}:${incident.code_context.line || 0}` : 'General Exception')}
+                          </code>
+                        </div>
+
+                        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="ds-btn ds-btn-primary ds-btn-sm"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onNavigate?.('copilot');
+                            }}
+                          >
+                            <Sparkles size={13} />
+                            <span>Ask SRE Copilot</span>
+                            <ArrowRight size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="ds-btn ds-btn-secondary ds-btn-sm"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelect(incident.id);
+                            }}
+                          >
+                            Close
+                          </button>
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '0.85rem' }}>
+                        <div style={{ padding: '0.8rem 0.95rem', backgroundColor: 'var(--bg-surface)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
+                          <strong style={{ fontSize: '11.5px', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.3rem' }}>
+                            AI Root Cause Analysis
+                          </strong>
+                          <p style={{ margin: 0, fontSize: '12.5px', lineHeight: 1.5, color: 'var(--text-primary)' }}>
+                            {incident.ai_diagnosis?.probable_root_cause || 'Root cause analysis unavailable.'}
+                          </p>
+                        </div>
+                        <div style={{ padding: '0.8rem 0.95rem', backgroundColor: 'var(--bg-surface)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
+                          <strong style={{ fontSize: '11.5px', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.3rem' }}>
+                            Suggested Remediation ({incident.ai_diagnosis?.recommended_action || 'INSPECT'})
+                          </strong>
+                          <p style={{ margin: 0, fontSize: '12.5px', lineHeight: 1.5, color: 'var(--text-primary)' }}>
+                            {incident.ai_diagnosis?.suggested_solution || incident.ai_diagnosis?.ai_recommendation || 'Review logs and service health.'}
+                          </p>
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </React.Fragment>
             );
           })}
         </tbody>
@@ -189,11 +254,13 @@ function IncidentsView({
   incidents,
   selectedIncidentId,
   onSelectIncident,
-  activeIncident,
   onNavigate
 }) {
   const [filterSeverity, setFilterSeverity] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [inspectedId, setInspectedId] = useState(null);
+
+  const inspectedIncident = incidents.find((inc) => inc.id === inspectedId) || null;
 
   const filtered = incidents.filter((inc) => {
     const matchesSev = filterSeverity === 'ALL' || String(inc.level).toUpperCase() === filterSeverity;
@@ -248,84 +315,17 @@ function IncidentsView({
         </div>
 
         <div className="ds-card-body" style={{ padding: 0 }}>
-          <IncidentTable incidents={filtered} selectedId={selectedIncidentId} onSelect={onSelectIncident} />
+          <IncidentTable
+            incidents={filtered}
+            selectedId={inspectedId}
+            onNavigate={onNavigate}
+            onSelect={(id) => {
+              setInspectedId((prev) => (prev === id ? null : id));
+              onSelectIncident?.(id);
+            }}
+          />
         </div>
       </section>
-
-      {activeIncident && (
-        <section className="ds-card">
-          <div className="ds-card-header" style={{ flexWrap: 'wrap' }}>
-            <div>
-              <h2 className="ds-card-title">
-                <Sparkles size={16} color="var(--color-purple)" />
-                <span>Incident Triage Summary: {activeIncident.id}</span>
-              </h2>
-              <p className="ds-card-subtitle">
-                Service: <code className="ds-code">{activeIncident.container || 'user-service'}</code> · Captured: {activeIncident.timestamp || '—'}
-              </p>
-            </div>
-            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="ds-btn ds-btn-primary ds-btn-sm"
-                onClick={() => onNavigate?.('ai')}
-              >
-                <Sparkles size={13} />
-                <span>AI Triage Runbook</span>
-                <ArrowRight size={12} />
-              </button>
-            </div>
-          </div>
-
-          <div className="ds-card-body">
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem', padding: '1rem', backgroundColor: 'var(--bg-surface-subtle)', borderRadius: 'var(--radius-sm)', marginBottom: '1rem', border: '1px solid var(--border-subtle)' }}>
-              <div>
-                <span style={{ fontSize: '10.5px', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-faint)', display: 'block', marginBottom: '0.25rem' }}>
-                  SEVERITY
-                </span>
-                <StatusBadge
-                  status={String(activeIncident.level).toLowerCase() === 'critical' ? 'critical' : 'warning'}
-                  label={activeIncident.level || 'ERROR'}
-                  size="sm"
-                />
-              </div>
-              <div>
-                <span style={{ fontSize: '10.5px', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-faint)', display: 'block', marginBottom: '0.25rem' }}>
-                  OCCURRENCES
-                </span>
-                <strong style={{ color: 'var(--text-primary)', fontSize: '13px' }}>{activeIncident.occurrence_count || 1} time(s)</strong>
-              </div>
-              <div>
-                <span style={{ fontSize: '10.5px', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-faint)', display: 'block', marginBottom: '0.25rem' }}>
-                  SLACK NOTIFICATION
-                </span>
-                <StatusBadge
-                  status={activeIncident.slack_delivered ? 'healthy' : 'warning'}
-                  label={activeIncident.slack_delivered ? '#devops-alerts' : 'Standby'}
-                  size="sm"
-                />
-              </div>
-              <div>
-                <span style={{ fontSize: '10.5px', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-faint)', display: 'block', marginBottom: '0.25rem' }}>
-                  SOURCE LOCATION
-                </span>
-                <code className="ds-code" style={{ color: 'var(--color-purple-text)' }}>
-                  {activeIncident.code_context?.potential_code_location || (activeIncident.code_context?.file ? `${activeIncident.code_context.file}:${activeIncident.code_context.line || 0}` : 'General Exception')}
-                </code>
-              </div>
-            </div>
-
-            <div style={{ padding: '0.85rem 1rem', backgroundColor: 'var(--color-danger-bg)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--color-danger-border)' }}>
-              <span style={{ color: 'var(--color-danger-text)', fontWeight: 600, fontSize: '11px', textTransform: 'uppercase', display: 'block', marginBottom: '0.25rem' }}>
-                ERROR SIGNATURE
-              </span>
-              <div style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-danger-text)', fontSize: '13px', wordBreak: 'break-all' }}>
-                {activeIncident.error_message || 'No error message recorded.'}
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
     </div>
   );
 }
@@ -446,77 +446,94 @@ function ReportingView({ metrics, incidents, logs, errorIntelligence, systemStat
   );
 }
 
-function ServiceTable({ systemStatus, backendConnected }) {
+function ServiceTable({ systemStatus, backendConnected, ec2Config, metrics }) {
   const database = systemStatus?.dependencies?.postgresql || { status: 'UNKNOWN' };
   const userAppHealthy = systemStatus?.status === 'UP' || systemStatus?.status === 'healthy';
   const dbHealthy = database.status === 'UP' || systemStatus?.details?.database === 'healthy';
+  const ec2Active = Boolean(ec2Config?.active);
+  const ec2Connected = Boolean(metrics?.ec2?.connected || ec2Config?.status === 'CONNECTED');
 
-  const rows = [
-    {
-      name: 'Web Application (user-service)',
-      zone: 'EC2 Instance 1 (App Server)',
-      probe: 'HTTP /health (:5000)',
-      state: userAppHealthy ? 'UP' : 'DOWN',
-      result: systemStatus?.http_code ? `HTTP ${systemStatus.http_code}${systemStatus.latency_ms != null ? ` · ${systemStatus.latency_ms} ms` : ''}` : (userAppHealthy ? 'HTTP 200 (Active)' : 'Connection refused'),
-      endpoint: 'http://localhost:5000'
-    },
-    {
-      name: 'Database (devops-postgres)',
-      zone: 'EC2 Instance 1 (App Server)',
-      probe: 'Direct PostgreSQL SELECT 1 (:5432)',
-      state: dbHealthy ? 'UP' : 'DOWN',
-      result: dbHealthy ? `Connected${database.latency_ms != null ? ` · ${database.latency_ms} ms` : ''}` : (database.reason || 'Standby / Down'),
-      endpoint: 'localhost:5432'
-    },
-    {
-      name: 'Python Incident Analysis Service',
-      zone: 'EC2 Instance 2 (DevOps Server)',
-      probe: 'Log tailer & Groq LPU Client',
-      state: 'UP',
-      result: 'Failure detection & secret masking active',
-      endpoint: 'Internal Daemon'
-    },
-    {
-      name: 'Centralized Ops Hub (devops-dashboard)',
-      zone: 'EC2 Instance 2 (DevOps Server)',
-      probe: 'FastAPI + React Dashboard (:5050)',
-      state: backendConnected ? 'UP' : 'DOWN',
-      result: backendConnected ? 'Live REST & SSE WebSocket active' : 'Unavailable',
-      endpoint: 'http://localhost:5050'
-    },
-    {
-      name: 'Jenkins CI/CD Automation',
-      zone: 'EC2 Instance 2 (DevOps Server)',
-      probe: 'Declarative Jenkinsfile (7 Stages)',
-      state: 'UP',
-      result: 'SSH Deploy to EC2 Instance 1 configured',
-      endpoint: 'http://localhost:8080'
-    },
-    {
-      name: 'External Groq AI Service',
-      zone: 'External LPU Cloud Engine',
-      probe: 'Groq API (Llama 3.3 70B Versatile)',
-      state: 'UP',
-      result: 'Sub-second RCA reasoning engine ready',
-      endpoint: 'https://api.groq.com'
-    },
-    {
-      name: 'Docker Hub Public / Local Registry',
-      zone: 'Container Image Distribution',
-      probe: 'Image tags & .env Secrets',
-      state: 'UP',
-      result: 'Zero-downtime SSH pull targets ready',
-      endpoint: 'https://hub.docker.com'
-    },
-    {
-      name: 'Slack Notification Hub',
-      zone: 'ChatOps Alerting Channel',
-      probe: 'Incoming Webhook (#devops-alerts)',
-      state: 'UP',
-      result: 'Block Kit card payloads ready',
-      endpoint: 'Incoming Webhook'
-    }
-  ];
+  const rows = ec2Active
+    ? [
+        {
+          name: 'Target EC2 Host (SSH)',
+          zone: 'AWS EC2 Instance',
+          probe: `SSH :${ec2Config.ssh_port || 22} (${ec2Config.ssh_user || 'ubuntu'})`,
+          state: ec2Connected ? 'UP' : 'DOWN',
+          result: ec2Connected
+            ? `${metrics?.host?.platform || 'Linux'} · Uptime ${metrics?.uptime?.formatted || '—'}`
+            : (metrics?.ec2?.error || ec2Config?.last_error || 'Awaiting SSH handshake'),
+          endpoint: ec2Config.ec2_host
+        },
+        {
+          name: ec2Config.app_name || 'EC2 Hosted Application',
+          zone: 'EC2 Application Process',
+          probe: `HTTP ${ec2Config.app_health_path || '/health'} (:${ec2Config.app_port || 5000})`,
+          state: userAppHealthy ? 'UP' : 'DOWN',
+          result: systemStatus?.http_code
+            ? `HTTP ${systemStatus.http_code}${systemStatus.latency_ms != null ? ` · ${systemStatus.latency_ms} ms` : ''}${systemStatus.via ? ` (${systemStatus.via})` : ''}`
+            : (systemStatus?.details?.error || 'Unreachable'),
+          endpoint: `http://${ec2Config.ec2_host}:${ec2Config.app_port || 5000}${ec2Config.app_health_path || '/health'}`
+        },
+        {
+          name: 'Remote EC2 Log Stream',
+          zone: 'EC2 SSH Log Tailer',
+          probe: ec2Config.docker_container ? `Docker (${ec2Config.docker_container})` : 'File Tail (SSH)',
+          state: ec2Connected ? 'UP' : 'UNKNOWN',
+          result: ec2Config.remote_log_path || ec2Config.docker_container || 'No log path configured',
+          endpoint: ec2Config.remote_log_path || ec2Config.docker_container || '—'
+        },
+        {
+          name: 'Monitoring Dashboard API',
+          zone: 'Local Ops Control Plane',
+          probe: 'FastAPI + React SPA (:5050)',
+          state: backendConnected ? 'UP' : 'DOWN',
+          result: backendConnected ? 'Live REST & SSE stream active' : 'Unavailable',
+          endpoint: 'http://localhost:5050'
+        },
+        {
+          name: 'Groq AI Triage Engine',
+          zone: 'External LLM Inference',
+          probe: 'Groq API (LLaMA 3.3 70B)',
+          state: 'UP',
+          result: 'Root-cause analysis & secret masking ready',
+          endpoint: 'https://api.groq.com'
+        }
+      ]
+    : [
+        {
+          name: 'Web Application (user-service)',
+          zone: 'Local Host',
+          probe: 'HTTP /health (:5000)',
+          state: userAppHealthy ? 'UP' : 'DOWN',
+          result: systemStatus?.http_code ? `HTTP ${systemStatus.http_code}${systemStatus.latency_ms != null ? ` · ${systemStatus.latency_ms} ms` : ''}` : (userAppHealthy ? 'HTTP 200 (Active)' : 'Connection refused'),
+          endpoint: 'http://localhost:5000'
+        },
+        {
+          name: 'Database (devops-postgres)',
+          zone: 'Local Host',
+          probe: 'Direct PostgreSQL SELECT 1 (:5432)',
+          state: dbHealthy ? 'UP' : 'DOWN',
+          result: dbHealthy ? `Connected${database.latency_ms != null ? ` · ${database.latency_ms} ms` : ''}` : (database.reason || 'Standby / Down'),
+          endpoint: 'localhost:5432'
+        },
+        {
+          name: 'Monitoring Dashboard API',
+          zone: 'Local Ops Control Plane',
+          probe: 'FastAPI + React Dashboard (:5050)',
+          state: backendConnected ? 'UP' : 'DOWN',
+          result: backendConnected ? 'Live REST & SSE active' : 'Unavailable',
+          endpoint: 'http://localhost:5050'
+        },
+        {
+          name: 'Groq AI Triage Engine',
+          zone: 'External LLM Inference',
+          probe: 'Groq API (Llama 3.3 70B Versatile)',
+          state: 'UP',
+          result: 'Sub-second RCA reasoning engine ready',
+          endpoint: 'https://api.groq.com'
+        }
+      ];
 
   return (
     <div className="ds-card">
@@ -524,13 +541,15 @@ function ServiceTable({ systemStatus, backendConnected }) {
         <div>
           <h2 className="ds-card-title">
             <Server size={16} color="var(--accent-primary)" />
-            <span>Monitored Architecture Services Fleet</span>
+            <span>{ec2Active ? `EC2 Monitored Services (${ec2Config.ec2_host})` : 'Monitored Services Fleet'}</span>
           </h2>
           <p className="ds-card-subtitle">
-            Full fleet of services, metrics collectors, databases, and pipelines across the 2-EC2 topology.
+            {ec2Active
+              ? 'Direct EC2-only monitoring via SSH (.pem) and application health/log probes.'
+              : 'Local host services. Connect an EC2 instance in System Settings → EC2 Connection to monitor a remote app.'}
           </p>
         </div>
-        <StatusBadge status="healthy" label="Active Services" />
+        <StatusBadge status={ec2Active ? (ec2Connected ? 'healthy' : 'warning') : 'healthy'} label={ec2Active ? 'EC2-Only Mode' : 'Local Mode'} />
       </div>
       <div className="ds-card-body" style={{ padding: 0 }}>
         <table className="ds-table">
@@ -575,11 +594,11 @@ function ServiceTable({ systemStatus, backendConnected }) {
 export default function OperationsPage({
   activeTab,
   onNavigate,
-  onSimulate,
   theme,
   onToggleTheme,
   systemStatus,
   metrics,
+  ec2Config,
   metricsHistory,
   metricsHistoryError,
   backendConnected,
@@ -588,7 +607,6 @@ export default function OperationsPage({
   logs,
   incidents,
   errorIntelligence,
-  deployments,
   selectedIncidentId,
   activeIncident,
   onSelectIncident,
@@ -603,10 +621,7 @@ export default function OperationsPage({
     logs: 'Log Explorer & Tracing',
     incidents: 'Incident Registry & Triage',
     ai: 'AI Diagnostic Troubleshooter',
-    cicd: 'CI/CD Pipelines & Jenkins',
     services: 'Services & Applications',
-    alerts: 'Alerts & Slack Notifications',
-    notifications: 'Alerts & Slack Notifications',
     reporting: 'Reports, SLAs & Analytics',
     settings: 'System Settings & Telemetry'
   };
@@ -618,22 +633,20 @@ export default function OperationsPage({
     logs: 'logs',
     incidents: 'incidents',
     ai: 'incidents',
-    cicd: 'deployments',
+    copilot: 'incidents',
     services: 'systemStatus',
     alerts: 'incidents',
     notifications: 'incidents'
   }[activeTab];
 
   const pageSourceStatus = sourceKey ? endpointStatus?.[sourceKey] : false;
-  const sourceLabel = activeTab === 'cicd'
-    ? 'Jenkins CI/CD Stream'
-    : pageSourceStatus
-      ? 'Live API Stream'
-      : hasMetricHistory && sourceKey === 'metrics'
-        ? 'Realtime Telemetry'
-        : backendConnected
-          ? 'Live Monitoring Connected'
-          : 'Connecting to API...';
+  const sourceLabel = pageSourceStatus
+    ? 'Live API Stream'
+    : hasMetricHistory && sourceKey === 'metrics'
+      ? 'Realtime Telemetry'
+      : backendConnected
+        ? 'Live Monitoring Connected'
+        : 'Connecting to API...';
 
   let content;
   if (activeTab === 'monitoring') {
@@ -648,8 +661,6 @@ export default function OperationsPage({
     );
   } else if (activeTab === 'logs') {
     content = <LogTerminal logs={logs} isRefreshing={isRefreshing} onRefresh={onRefresh} onNavigate={onNavigate} />;
-  } else if (activeTab === 'cicd') {
-    content = <PipelineHistory deployments={deployments} />;
   } else if (activeTab === 'incidents') {
     content = (
       <IncidentsView
@@ -660,26 +671,13 @@ export default function OperationsPage({
         onNavigate={onNavigate}
       />
     );
-  } else if (activeTab === 'ai') {
+  } else if (activeTab === 'copilot') {
     content = (
-      <AiTriagePanel
+      <SreCopilotPage
         incidents={incidents}
         activeIncident={activeIncident}
         selectedIncidentId={selectedIncidentId}
         onSelectIncident={onSelectIncident}
-        onNavigate={onNavigate}
-        onSimulate={onSimulate}
-      />
-    );
-  } else if (activeTab === 'alerts' || activeTab === 'notifications') {
-    content = (
-      <SlackNotificationPanel
-        incidents={incidents}
-        activeIncident={activeIncident}
-        selectedIncidentId={selectedIncidentId}
-        onSelectIncident={onSelectIncident}
-        onNavigate={onNavigate}
-        onSimulate={onSimulate}
       />
     );
   } else if (activeTab === 'reporting') {
@@ -693,7 +691,7 @@ export default function OperationsPage({
       />
     );
   } else if (activeTab === 'services') {
-    content = <ServiceTable systemStatus={systemStatus} backendConnected={backendConnected} />;
+    content = <ServiceTable systemStatus={systemStatus} backendConnected={backendConnected} ec2Config={ec2Config} metrics={metrics} />;
   } else if (activeTab === 'settings') {
     content = (
       <SettingsPage
@@ -702,15 +700,16 @@ export default function OperationsPage({
         setPollInterval={setPollInterval}
         systemStatus={systemStatus}
         metrics={metrics}
+        ec2Config={ec2Config}
         incidents={incidents}
         theme={theme}
         onToggleTheme={onToggleTheme}
-        onSimulate={onSimulate}
         onNavigate={onNavigate}
+        onRefresh={onRefresh}
       />
     );
   } else {
-    content = <ServiceTable systemStatus={systemStatus} backendConnected={backendConnected} />;
+    content = <ServiceTable systemStatus={systemStatus} backendConnected={backendConnected} ec2Config={ec2Config} metrics={metrics} />;
   }
 
   return (

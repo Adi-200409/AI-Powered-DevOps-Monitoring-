@@ -28,9 +28,9 @@ import {
 } from 'lucide-react';
 
 const SOURCE_OPTIONS = [
-  { value: 'all', label: 'All Sources (Loki)' },
-  { value: 'application', label: 'App Log (EC2-1)' },
-  { value: 'docker', label: 'Promtail Docker Stream' }
+  { value: 'all', label: 'All Sources' },
+  { value: 'application', label: 'Application Log' },
+  { value: 'docker', label: 'Docker Container Logs' }
 ];
 
 const QUICK_PRESETS = [
@@ -457,80 +457,6 @@ export default function LogTerminal({ logs, isRefreshing, onRefresh, onNavigate 
             <RefreshCw size={13} className={isRefreshing ? 'spin-anim' : ''} />
             <span>{isRefreshing ? 'Syncing...' : 'Refresh'}</span>
           </button>
-        </div>
-      </div>
-
-      {/* Log Volume Severity Breakdown Bar (Mini Histogram) */}
-      <div style={{
-        background: '#ffffff',
-        border: '1px solid #e2e8f0',
-        borderRadius: '12px',
-        padding: '0.85rem 1.25rem',
-        boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '8px'
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}>
-          <span style={{ fontWeight: 600, color: '#334155' }}>Log Volume &amp; Severity Distribution ({counts.total} Events)</span>
-          <span style={{ color: '#64748b' }}>Showing {filteredLines.length} matched lines</span>
-        </div>
-
-        {/* Multi-segment distribution bar */}
-        <div style={{ height: '8px', width: '100%', background: '#f1f5f9', borderRadius: '4px', overflow: 'hidden', display: 'flex' }}>
-          {counts.critical > 0 && (
-            <div
-              style={{ width: `${counts.critPct}%`, background: '#ef4444' }}
-              title={`Critical: ${counts.critical} (${counts.critPct}%)`}
-            />
-          )}
-          {counts.error > 0 && (
-            <div
-              style={{ width: `${counts.errPct}%`, background: '#f59e0b' }}
-              title={`Error: ${counts.error} (${counts.errPct}%)`}
-            />
-          )}
-          {counts.warning > 0 && (
-            <div
-              style={{ width: `${counts.warnPct}%`, background: '#8b5cf6' }}
-              title={`Warning: ${counts.warning} (${counts.warnPct}%)`}
-            />
-          )}
-          {counts.info > 0 && (
-            <div
-              style={{ width: `${counts.infoPct}%`, background: '#10b981' }}
-              title={`Info: ${counts.info} (${counts.infoPct}%)`}
-            />
-          )}
-        </div>
-
-        {/* Severity Clickable Pills */}
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '4px' }}>
-          {[
-            { id: 'ALL', label: `ALL (${counts.total})`, bg: '#f8fafc', color: '#0f172a' },
-            { id: 'CRITICAL', label: `CRITICAL (${counts.critical})`, bg: 'rgba(239, 68, 68, 0.1)', color: '#dc2626' },
-            { id: 'ERROR', label: `ERROR (${counts.error})`, bg: 'rgba(245, 158, 11, 0.1)', color: '#d97706' },
-            { id: 'WARNING', label: `WARNING (${counts.warning})`, bg: 'rgba(139, 92, 246, 0.1)', color: '#7c3aed' },
-            { id: 'INFO', label: `INFO (${counts.info})`, bg: 'rgba(16, 185, 129, 0.1)', color: '#059669' }
-          ].map((lvl) => (
-            <button
-              key={lvl.id}
-              type="button"
-              onClick={() => setFilterLevel(lvl.id)}
-              style={{
-                border: filterLevel === lvl.id ? `2px solid ${lvl.color}` : '1px solid #e2e8f0',
-                background: lvl.bg,
-                color: lvl.color,
-                fontSize: '11px',
-                fontWeight: 600,
-                padding: '3px 9px',
-                borderRadius: '6px',
-                cursor: 'pointer'
-              }}
-            >
-              {lvl.label}
-            </button>
-          ))}
         </div>
       </div>
 

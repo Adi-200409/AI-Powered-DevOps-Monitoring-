@@ -20,6 +20,7 @@ async function fetchJson(path) {
 export function useDevOpsData() {
   const [systemStatus, setSystemStatus] = useState(null);
   const [metrics, setMetrics] = useState(null);
+  const [ec2Config, setEc2Config] = useState(null);
   const [logs, setLogs] = useState({ lines: [], count: 0, source: 'all' });
   const [incidents, setIncidents] = useState([]);
   const [errorIntelligence, setErrorIntelligence] = useState({
@@ -29,7 +30,6 @@ export function useDevOpsData() {
     summary: {},
     remediation: { enabled: false, approval_required: true, available_runbooks: [] }
   });
-  const [deployments, setDeployments] = useState([]);
   const [selectedIncidentId, setSelectedIncidentId] = useState(null);
 
   const [backendConnected, setBackendConnected] = useState(false);
@@ -39,8 +39,7 @@ export function useDevOpsData() {
     metricsHistory: false,
     logs: false,
     incidents: false,
-    errorIntelligence: false,
-    deployments: false
+    errorIntelligence: false
   });
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
@@ -65,17 +64,19 @@ export function useDevOpsData() {
         fetchJson('/api/metrics'),
         fetchJson(`/api/logs?max_lines=150&source=${encodeURIComponent(requestedSource)}`),
         fetchJson('/api/incidents'),
-        fetchJson('/api/deployments'),
-        fetchJson('/api/error-intelligence')
+        fetchJson('/api/error-intelligence'),
+        fetchJson('/api/ec2/config')
       ]);
       const nextEndpointStatus = {
         systemStatus: results[0].status === 'fulfilled',
         metrics: results[1].status === 'fulfilled',
         logs: results[2].status === 'fulfilled',
         incidents: results[3].status === 'fulfilled',
-        deployments: results[4].status === 'fulfilled',
-        errorIntelligence: results[5].status === 'fulfilled'
+        errorIntelligence: results[4].status === 'fulfilled'
       };
+      if (results[5].status === 'fulfilled') {
+        setEc2Config(results[5].value);
+      }
 
       if (nextEndpointStatus.systemStatus) setSystemStatus(results[0].value);
       if (nextEndpointStatus.metrics) {
@@ -122,12 +123,8 @@ export function useDevOpsData() {
             : nextIncidents[0]?.id || null
         );
       }
-      if (nextEndpointStatus.deployments) {
-        const data = results[4].value;
-        setDeployments(Array.isArray(data.deployments) ? data.deployments : []);
-      }
       if (nextEndpointStatus.errorIntelligence) {
-        setErrorIntelligence(results[5].value);
+        setErrorIntelligence(results[4].value);
       }
 
       let historyAvailable = false;
@@ -214,27 +211,6 @@ export function useDevOpsData() {
   // Selected incident object
   const activeIncident = incidents.find((i) => i.id === selectedIncidentId) || incidents[0] || null;
 
-  // Simulation trigger: dispatches error to backend for monitoring pipeline to detect
-  const triggerSimulation = async (type = 'db_error') => {
-    const errorType = type === 'crash' ? 'crash' : 'db';
-    try {
-      await fetchJson(`/api/simulate-error?error_type=${encodeURIComponent(errorType)}`);
-    } catch {
-      try {
-        const directUrl = errorType === 'crash'
-          ? 'http://localhost:5000/api/simulate-crash'
-          : 'http://localhost:5000/api/simulate-db-error';
-        await fetch(directUrl, { method: 'POST' });
-      } catch (err) {
-        console.error('Failed to trigger simulation:', err);
-      }
-    }
-    // Refresh to fetch real incident created by the monitoring orchestrator
-    setTimeout(() => {
-      fetchData();
-    }, 1200);
-  };
-
   const remediateIncident = useCallback(async (incidentId, runbook) => {
     const response = await fetch(`${API_BASE}/api/incidents/${encodeURIComponent(incidentId)}/remediate`, {
       method: 'POST',
@@ -259,12 +235,13 @@ export function useDevOpsData() {
   return {
     systemStatus,
     metrics,
+    ec2Config,
+    setEc2Config,
     metricsHistory,
     metricsHistoryError,
     logs,
     incidents,
     errorIntelligence,
-    deployments,
     selectedIncidentId,
     setSelectedIncidentId,
     activeIncident,
@@ -277,7 +254,6 @@ export function useDevOpsData() {
     cpuHistory,
     memoryHistory,
     fetchData,
-    remediateIncident,
-    triggerSimulation
+    remediateIncident
   };
 }

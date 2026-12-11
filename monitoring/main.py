@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import List, Dict, Any, Optional
 
 from monitoring.log_collector import LogCollector
+from monitoring.ec2_connector import EC2Connector
 from monitoring.error_detector import ErrorDetector
 from monitoring.code_analyzer import CodeAnalyzer
 from monitoring.groq_analyzer import GroqAnalyzer
@@ -197,12 +198,64 @@ def _watch_docker_container(container_name: str, stop_event: threading.Event) ->
             stop_event.wait(5)
 
 
+def _watch_ec2_remote_logs(connector: EC2Connector, stop_event: threading.Event) -> None:
+    """Tail remote EC2 application logs over SSH and feed detected errors into AI triage."""
+    cfg = connector.config
+    detector = ErrorDetector(target_container=cfg.app_name or cfg.ec2_host)
+    analyzer = CodeAnalyzer()
+    groq = GroqAnalyzer()
+    slack = SlackNotifier()
+    log_collector = LogCollector()
+
+    while not stop_event.is_set():
+        current_event: List[str] = []
+        try:
+            for line in connector.tail_remote_logs(stop_event=stop_event, source="application"):
+                if stop_event.is_set():
+                    break
+                if log_collector.TIMESTAMP_PATTERN.match(line):
+                    if current_event and any(detector.is_actionable_error(item) for item in current_event):
+                        process_error_event(
+                            error_lines=current_event,
+                            detector=detector,
+                            analyzer=analyzer,
+                            groq=groq,
+                            slack=slack,
+                        )
+                    current_event = [line]
+                else:
+                    current_event.append(line)
+                    if any(detector.is_actionable_error(line) for line in [line]) and len(current_event) == 1:
+                        pass
+            if current_event and any(detector.is_actionable_error(item) for item in current_event):
+                process_error_event(
+                    error_lines=current_event,
+                    detector=detector,
+                    analyzer=analyzer,
+                    groq=groq,
+                    slack=slack,
+                )
+        except RuntimeError as exc:
+            print(f"[EC2 watcher:{cfg.ec2_host}] {exc}")
+        if not stop_event.is_set():
+            stop_event.wait(5)
+
+
 def run_pipeline():
-    """Listen to application and configured Docker logs for error events."""
+    """Listen to EC2 remote logs (when active) or local application/Docker logs."""
     print("=================================================================")
     print("  AI-Powered DevOps Monitoring Service Started")
-    print("  Listening for ERROR and CRITICAL events in application.log...")
+    print("  Listening for ERROR and CRITICAL events...")
     print("=================================================================")
+
+    ec2 = EC2Connector()
+    if ec2.is_active:
+        cfg = ec2.config
+        print(f"  EC2 Remote Mode Active -> {cfg.ssh_user}@{cfg.ec2_host}:{cfg.ssh_port}")
+        print(f"  Tailing remote log: {cfg.remote_log_path}")
+        stop_event = threading.Event()
+        _watch_ec2_remote_logs(ec2, stop_event)
+        return
 
     collector = LogCollector()
     detector = ErrorDetector()

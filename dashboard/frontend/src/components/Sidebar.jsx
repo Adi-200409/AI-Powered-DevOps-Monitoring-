@@ -11,7 +11,6 @@ import {
   Sun,
   Moon,
   Sparkles,
-  GitBranch,
   ShieldAlert,
   LineChart,
   X
@@ -26,6 +25,8 @@ export default function Sidebar({
   onClose,
   activeAlertCount = 0,
   systemStatus,
+  metrics,
+  ec2Config,
   backendConnected = false
 }) {
   const isDashboard = activeTab === 'overview' || activeTab === 'dashboard';
@@ -46,33 +47,31 @@ export default function Sidebar({
     {
       label: 'Incident Intelligence',
       items: [
-        { id: 'ai', label: 'AI Troubleshooter', icon: Sparkles, active: activeTab === 'ai', badge: 'AI Copilot', badgeType: 'ai' },
-        { id: 'incidents', label: 'Incident Registry', icon: ShieldAlert, active: activeTab === 'incidents' },
-        {
-          id: 'alerts',
-          label: 'Alerts & Slack',
-          icon: Bell,
-          active: activeTab === 'alerts' || activeTab === 'notifications',
-          badge: activeAlertCount > 0 ? `${activeAlertCount}` : null,
-          badgeType: 'alert'
-        }
+        { id: 'copilot', label: 'SRE Copilot', icon: Sparkles, active: activeTab === 'copilot', badge: 'AI Copilot', badgeType: 'ai' },
+        { id: 'incidents', label: 'Incident Registry', icon: ShieldAlert, active: activeTab === 'incidents', badge: activeAlertCount > 0 ? `${activeAlertCount}` : null, badgeType: 'alert' }
       ]
     },
     {
-      label: 'Delivery & Config',
+      label: 'Analytics & Config',
       items: [
-        { id: 'cicd', label: 'CI/CD Pipelines', icon: GitBranch, active: activeTab === 'cicd' },
         { id: 'reporting', label: 'Reports & SLAs', icon: LineChart, active: activeTab === 'reporting' },
         { id: 'settings', label: 'System Settings', icon: Settings, active: activeTab === 'settings' }
       ]
     }
   ];
 
-  const activeServices = [
-    { name: 'user-service', port: '5000', status: userAppHealthy ? 'Healthy' : 'Degraded', isUp: userAppHealthy },
-    { name: 'devops-postgres', port: '5432', status: dbHealthy ? 'Healthy' : 'Standby', isUp: dbHealthy },
-    { name: 'devops-dashboard', port: '5050', status: backendConnected ? 'Healthy' : 'Connecting', isUp: backendConnected }
-  ];
+  const ec2Connected = Boolean(metrics?.ec2?.connected || ec2Config?.status === 'CONNECTED');
+  const activeServices = ec2Config?.active
+    ? [
+        { name: ec2Config.ec2_host || 'ec2-host', port: String(ec2Config.ssh_port || 22), status: ec2Connected ? 'Connected' : 'Pending', isUp: ec2Connected },
+        { name: ec2Config.app_name || 'ec2-app', port: String(ec2Config.app_port || 5000), status: userAppHealthy ? 'Healthy' : 'Down', isUp: userAppHealthy },
+        { name: 'devops-dashboard', port: '5050', status: backendConnected ? 'Healthy' : 'Connecting', isUp: backendConnected }
+      ]
+    : [
+        { name: 'user-service', port: '5000', status: userAppHealthy ? 'Healthy' : 'Degraded', isUp: userAppHealthy },
+        { name: 'devops-postgres', port: '5432', status: dbHealthy ? 'Healthy' : 'Standby', isUp: dbHealthy },
+        { name: 'devops-dashboard', port: '5050', status: backendConnected ? 'Healthy' : 'Connecting', isUp: backendConnected }
+      ];
 
   return (
     <>

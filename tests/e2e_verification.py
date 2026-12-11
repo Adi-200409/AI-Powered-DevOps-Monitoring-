@@ -40,7 +40,6 @@ from dashboard.app import (
     get_metrics_history,
     get_logs,
     get_incidents,
-    get_deployments,
     get_error_intelligence,
     simulate_error,
     FRONTEND_DIST,
@@ -253,11 +252,6 @@ def run_e2e_verification():
           "summary" in d_intel and "patterns" in d_intel and "remediation" in d_intel,
           f"Analyzed: {d_intel.get('summary', {}).get('incidents_analyzed')}, "
           f"Patterns: {d_intel.get('summary', {}).get('recurring_patterns')}")
-
-    d_deployments = get_deployments()
-    check("Dashboard: GET /api/deployments",
-          "deployments" in d_deployments and isinstance(d_deployments["deployments"], list),
-          f"Deployment records: {len(d_deployments.get('deployments', []))}")
 
     d_sim = simulate_error(error_type="db")
     check("Dashboard: POST /api/simulate-error",

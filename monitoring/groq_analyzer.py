@@ -366,24 +366,39 @@ class GroqAnalyzer:
         root_cause = ai_diag.get("probable_root_cause", "")
         rec_action = ai_diag.get("recommended_action", "RESTART_CONTAINER")
 
-        # If Groq client is active, generate a tailored LLM response
+        live_ctx = incident_data.get("live_context") or {}
+        health_info = live_ctx.get("health") or {}
+        metrics_info = live_ctx.get("metrics") or {}
+        intel_info = live_ctx.get("error_intelligence") or {}
+        recent_logs = live_ctx.get("recent_logs") or []
+
+        # If Groq client is active, generate a tailored LLM response grounded in live monitoring
         if self.client:
             try:
                 system_prompt = (
-                    "You are an expert DevOps AI Copilot. The user is an SRE debugging an active production incident.\n"
-                    f"Incident ID: {incident_data.get('id')}\n"
-                    f"Container / Host: {container}\n"
-                    f"Error Message: {error_msg}\n"
-                    f"Code Location: {code_location}\n"
-                    f"Root Cause: {root_cause}\n"
-                    f"Recommended Action: {rec_action}\n"
-                    "Provide clear, concise, code-informed answers directly addressing the user's specific question."
+                    "You are a dedicated SRE Monitoring & Server Diagnostics Copilot. "
+                    "Your ONLY purpose is to analyze live server condition, EC2/application health checks, "
+                    "resource metrics, error intelligence, and logs. Do NOT engage in general/off-topic chat; "
+                    "if asked something unrelated to server/application monitoring, politely redirect to server diagnostics.\n\n"
+                    f"Target Host: {metrics_info.get('host', 'localhost')} ({metrics_info.get('platform', 'unknown')}) · Uptime: {metrics_info.get('uptime', 'N/A')}\n"
+                    f"App Health: {health_info.get('status', 'UNKNOWN')} (HTTP {health_info.get('http_code', 'N/A')}, latency {health_info.get('latency_ms', 'N/A')}ms, via {health_info.get('via', 'direct')})\n"
+                    f"Host Resources: CPU {metrics_info.get('cpu_percent', 'N/A')}% ({metrics_info.get('cpu_cores', '?')} cores), "
+                    f"Memory {metrics_info.get('memory_percent', 'N/A')}% ({metrics_info.get('memory_used_gb', '?')}/{metrics_info.get('memory_total_gb', '?')} GB), "
+                    f"Disk {metrics_info.get('disk_percent', 'N/A')}% ({metrics_info.get('disk_used_gb', '?')}/{metrics_info.get('disk_total_gb', '?')} GB)\n"
+                    f"Active Threshold Alerts: {metrics_info.get('alerts', [])}\n"
+                    f"Top Processes: {metrics_info.get('top_processes', [])}\n"
+                    f"Error Intelligence Summary: {intel_info.get('summary', {})} | Anomalies: {intel_info.get('anomalies', [])}\n"
+                    f"Active Incident ({incident_data.get('id')} in {container}): {error_msg} | Location: {code_location} | Root Cause: {root_cause}\n"
+                    f"Recent Logs (last {len(recent_logs)} lines):\n" + "\n".join(recent_logs[-12:]) + "\n"
+                    "Always cite the actual numbers, HTTP codes, and log lines above."
                 )
                 messages = [{"role": "system", "content": system_prompt}]
                 if chat_history:
                     for m in chat_history[-6:]:
-                        role = "assistant" if m.get("sender") == "ai" else "user"
-                        messages.append({"role": role, "content": m.get("text", "")})
+                        role = m.get("role") or ("assistant" if m.get("sender") == "ai" else "user")
+                        content = m.get("content") if m.get("content") is not None else m.get("text", "")
+                        if content:
+                            messages.append({"role": role, "content": content})
                 messages.append({"role": "user", "content": user_question})
 
                 completion = self.client.chat.completions.create(
@@ -398,7 +413,33 @@ class GroqAnalyzer:
 
         # Context-aware fallback response generator
         q = user_question.lower()
-        if "line" in q or "stack trace" in q or "where" in q:
+        if any(k in q for k in ("health", "helth", "healthy", "status", "condition", "server", "system", "cpu", "memory", "ram", "disk", "metric", "process", "alert")):
+            app_status = health_info.get("status", "UNKNOWN")
+            http_code = health_info.get("http_code", "N/A")
+            latency = health_info.get("latency_ms")
+            latency_str = f"{latency}ms" if latency is not None else "N/A"
+            host_name = metrics_info.get("host", "localhost")
+            uptime = metrics_info.get("uptime", "N/A")
+            alerts = metrics_info.get("alerts") or []
+            alert_text = ", ".join(a.get("message", "") for a in alerts) if alerts else "None (all thresholds nominal)"
+            procs = metrics_info.get("top_processes") or []
+            proc_text = ", ".join(f"{p.get('name')} ({p.get('memory_mb')} MB)" for p in procs[:3]) if procs else "Unavailable"
+            return (
+                f"**Live Server & Application Condition ({host_name})**\n"
+                f"- **Application Health**: `{app_status}` (HTTP `{http_code}`, Latency `{latency_str}`)\n"
+                f"- **Uptime**: `{uptime}`\n"
+                f"- **CPU**: `{metrics_info.get('cpu_percent', 'N/A')}%` ({metrics_info.get('cpu_cores', '?')} cores)\n"
+                f"- **Memory**: `{metrics_info.get('memory_percent', 'N/A')}%` ({metrics_info.get('memory_used_gb', '?')}/{metrics_info.get('memory_total_gb', '?')} GB)\n"
+                f"- **Disk**: `{metrics_info.get('disk_percent', 'N/A')}%` ({metrics_info.get('disk_used_gb', '?')}/{metrics_info.get('disk_total_gb', '?')} GB)\n"
+                f"- **Top Processes**: {proc_text}\n"
+                f"- **Active Alerts**: {alert_text}"
+            )
+        elif "log" in q:
+            if recent_logs:
+                snippet = "\n".join(recent_logs[-8:])
+                return f"**Latest {min(8, len(recent_logs))} Log Lines**:\n```\n{snippet}\n```"
+            return "No recent log lines were returned by the log collector."
+        elif "line" in q or "stack trace" in q or "where" in q:
             return (
                 f"The failure was traced to `{code_location}` in container `{container}`. "
                 f"The exact exception was triggered during `get_db_connection()` where the network socket attempt timed out. "
@@ -406,10 +447,11 @@ class GroqAnalyzer:
             )
         elif "fix" in q or "permanent" in q or "code" in q:
             return (
-                f"To fix this permanently in code:\n"
-                f"1. **Implement Connection Pooling**: Use SQLAlchemy `QueuePool` with `pool_size=10, max_overflow=20`.\n"
-                f"2. **Add Retry with Backoff**: Wrap `psycopg2.connect` with `tenacity` retrying up to 3 times with exponential backoff.\n"
-                f"3. **Health Probes**: Ensure FastAPI has `/health/live` and `/health/ready` checking DB socket ping before accepting ingress traffic."
+                f"**Recommended Code Remediation (`{code_location}` in `{container}`)**\n"
+                f"• **Root Issue**: {root_cause or error_msg or 'Connection or runtime failure'}\n"
+                f"• **Connection Pooling**: Configure SQLAlchemy `QueuePool` (`pool_size=10`, `max_overflow=20`) to prevent pool exhaustion.\n"
+                f"• **Retry with Backoff**: Wrap `psycopg2.connect` with `tenacity` (3 retries with exponential backoff).\n"
+                f"• **Readiness Probe**: Expose `/health/ready` verifying DB connectivity before routing traffic."
             )
         elif "blast radius" in q or "other services" in q or "impact" in q:
             return (

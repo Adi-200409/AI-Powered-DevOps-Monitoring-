@@ -27,6 +27,7 @@ if BASE_DIR not in sys.path:
 
 from monitoring.metrics_collector import MetricsCollector
 from monitoring.log_collector import LogCollector
+from monitoring.ec2_connector import EC2Config, EC2Connector
 from monitoring.main import load_incidents, update_incident
 from monitoring.error_intelligence import build_error_intelligence
 from monitoring.remediation import (
@@ -60,6 +61,7 @@ app.add_middleware(
 
 metrics_collector = MetricsCollector()
 log_collector = LogCollector()
+ec2_connector = EC2Connector()
 groq_analyzer = GroqAnalyzer()
 
 AUTO_REMEDIATION_STATE = {
@@ -83,7 +85,10 @@ http_session.trust_env = False
 
 @app.get("/api/system-status")
 def system_status():
-    """Panel 1: FastAPI Application status and health check."""
+    """Panel 1: Application status and health check (remote EC2 or local)."""
+    if ec2_connector.is_active:
+        return ec2_connector.probe_app_health()
+
     started_at = datetime.now(timezone.utc)
     status_data = {
         "status": "DOWN",
@@ -92,6 +97,7 @@ def system_status():
         "details": {},
         "sampled_at": started_at.isoformat(),
         "latency_ms": None,
+        "ec2": {"enabled": False, "host": None},
         "dependencies": {
             "postgresql": {"status": "UNKNOWN", "reason": "application unavailable"}
         },
@@ -136,7 +142,14 @@ def system_status():
 @app.get("/api/metrics")
 def get_metrics():
     """Return host telemetry plus measured application request and latency metrics."""
+    if ec2_connector.is_active:
+        metrics = ec2_connector.collect_remote_metrics(MetricsCollector._get_thresholds())
+        metrics["service"] = ec2_connector.probe_app_metrics()
+        metrics_collector.record_sample(metrics)
+        return metrics
+
     metrics = metrics_collector.get_system_metrics()
+    metrics["ec2"] = {"enabled": False, "connected": False, "source": "local"}
     try:
         service_response = http_session.get(APP_METRICS_URL, timeout=1.0)
         if service_response.ok:
@@ -177,32 +190,7 @@ def get_metrics_history(
     }
 
 
-@app.get("/api/logs")
-def get_logs(max_lines: int = 150, source: str = "all"):
-    """Return a bounded window of application, Docker, or combined log records."""
-    if not 1 <= max_lines <= 1000:
-        raise HTTPException(status_code=422, detail="max_lines must be between 1 and 1000")
-
-    source_name = source.lower().strip()
-    if source_name not in {"all", "application", "docker"}:
-        raise HTTPException(status_code=422, detail="source must be all, application, or docker")
-
-    logs = []
-    source_errors = {}
-    requested_sources = ["application", "docker"] if source_name == "all" else [source_name]
-    for log_source in requested_sources:
-        try:
-            source_logs = (
-                log_collector.read_all_logs(max_lines=max_lines)
-                if log_source == "application"
-                else log_collector.fetch_docker_logs(tail=max_lines)
-            )
-            logs.extend(f"[{log_source}] {line}" for line in source_logs)
-        except RuntimeError as exc:
-            source_errors[log_source] = str(exc)
-        except OSError as exc:
-            source_errors[log_source] = f"Unable to read {log_source} logs: {exc}"
-
+def _sort_and_summarize_logs(logs: List[str], source_name: str, max_lines: int) -> Dict[str, Any]:
     if source_name == "all":
         def timestamp_key(line):
             candidate = line.split("] ", 1)[-1]
@@ -226,16 +214,62 @@ def get_logs(max_lines: int = 150, source: str = "all"):
         "warning": sum(1 for line in logs if "WARN" in line.upper()),
         "error": sum(1 for line in logs if "ERROR" in line.upper() or "CRITICAL" in line.upper()),
     }
+    return {"logs": logs, "summary": summary}
+
+
+@app.get("/api/logs")
+def get_logs(max_lines: int = 150, source: str = "all"):
+    """Return a bounded window of application, Docker, or combined log records."""
+    if not 1 <= max_lines <= 1000:
+        raise HTTPException(status_code=422, detail="max_lines must be between 1 and 1000")
+
+    source_name = source.lower().strip()
+    if source_name not in {"all", "application", "docker"}:
+        raise HTTPException(status_code=422, detail="source must be all, application, or docker")
+
+    if ec2_connector.is_active:
+        logs, source_errors = ec2_connector.read_remote_logs(max_lines=max_lines, source=source_name)
+        if source_name != "all" and source_errors:
+            raise HTTPException(status_code=503, detail=source_errors[source_name])
+        processed = _sort_and_summarize_logs(logs, source_name, max_lines)
+        cfg = ec2_connector.config
+        return {
+            "lines": processed["logs"],
+            "count": len(processed["logs"]),
+            "source": source_name,
+            "container_name": cfg.docker_container or cfg.app_name,
+            "ec2_host": cfg.ec2_host,
+            "summary": processed["summary"],
+            "source_errors": source_errors,
+        }
+
+    logs = []
+    source_errors = {}
+    requested_sources = ["application", "docker"] if source_name == "all" else [source_name]
+    for log_source in requested_sources:
+        try:
+            source_logs = (
+                log_collector.read_all_logs(max_lines=max_lines)
+                if log_source == "application"
+                else log_collector.fetch_docker_logs(tail=max_lines)
+            )
+            logs.extend(f"[{log_source}] {line}" for line in source_logs)
+        except RuntimeError as exc:
+            source_errors[log_source] = str(exc)
+        except OSError as exc:
+            source_errors[log_source] = f"Unable to read {log_source} logs: {exc}"
+
+    processed = _sort_and_summarize_logs(logs, source_name, max_lines)
 
     if source_name != "all" and source_errors:
         raise HTTPException(status_code=503, detail=source_errors[source_name])
 
     return {
-        "lines": logs,
-        "count": len(logs),
+        "lines": processed["logs"],
+        "count": len(processed["logs"]),
         "source": source_name,
         "container_name": log_collector.container_name,
-        "summary": summary,
+        "summary": processed["summary"],
         "source_errors": source_errors,
     }
 
@@ -250,7 +284,18 @@ def stream_logs(source: str = "all"):
     def event_stream():
         event_queue = queue.Queue(maxsize=1000)
         stop_event = threading.Event()
-        requested_sources = ["application", "docker"] if source_name == "all" else [source_name]
+        ec2_active = ec2_connector.is_active
+        if ec2_active and source_name == "all":
+            cfg = ec2_connector.config
+            requested_sources = []
+            if cfg.remote_log_path:
+                requested_sources.append("application")
+            if cfg.docker_container:
+                requested_sources.append("docker")
+            if not requested_sources:
+                requested_sources = ["application"]
+        else:
+            requested_sources = ["application", "docker"] if source_name == "all" else [source_name]
 
         def enqueue(payload):
             while not stop_event.is_set():
@@ -262,11 +307,14 @@ def stream_logs(source: str = "all"):
 
         def publish_lines(log_source):
             try:
-                stream = (
-                    log_collector.tail_log_stream(stop_event=stop_event)
-                    if log_source == "application"
-                    else log_collector.tail_docker_logs(stop_event=stop_event)
-                )
+                if ec2_active:
+                    stream = ec2_connector.tail_remote_logs(stop_event=stop_event, source=log_source)
+                else:
+                    stream = (
+                        log_collector.tail_log_stream(stop_event=stop_event)
+                        if log_source == "application"
+                        else log_collector.tail_docker_logs(stop_event=stop_event)
+                    )
                 for line in stream:
                     if stop_event.is_set():
                         break
@@ -331,35 +379,19 @@ class AutoRemediationSettingsRequest(BaseModel):
     cooldown_seconds: int = 300
 
 
-class AWSConfigRequest(BaseModel):
-    region: str = "us-east-1"
-    account_id: str = "123456789012"
-    ec2_host: str = "ec2-54-210-100-24.compute-1.amazonaws.com"
-    instance_id: str = "i-09a8b7c6d5e4f3210"
-    connection_method: str = "ssh"  # "ssh" | "ssm" | "instance_connect"
+class EC2ConfigRequest(BaseModel):
+    enabled: bool = True
+    ec2_host: str = ""
     ssh_user: str = "ubuntu"
     ssh_port: int = 22
-    ssh_key_path: str = "~/.ssh/devops-key.pem"
-    ecr_registry_url: str = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
-    auth_method: str = "instance_profile"
-    s3_backup_bucket: Optional[str] = "devops-monitoring-telemetry-backups"
-
-
-AWS_CONFIG_STATE = {
-    "region": os.getenv("AWS_REGION", "us-east-1"),
-    "account_id": os.getenv("AWS_ACCOUNT_ID", "123456789012"),
-    "ec2_host": os.getenv("EC2_HOST", "ec2-54-210-100-24.compute-1.amazonaws.com"),
-    "instance_id": os.getenv("AWS_INSTANCE_ID", "i-09a8b7c6d5e4f3210"),
-    "connection_method": os.getenv("AWS_CONNECTION_METHOD", "ssh"),
-    "ssh_user": os.getenv("AWS_SSH_USER", "ubuntu"),
-    "ssh_port": int(os.getenv("AWS_SSH_PORT", "22")),
-    "ssh_key_path": os.getenv("AWS_SSH_KEY_PATH", "~/.ssh/devops-key.pem"),
-    "ecr_registry_url": os.getenv("ECR_REGISTRY_URL", "123456789012.dkr.ecr.us-east-1.amazonaws.com"),
-    "auth_method": os.getenv("AWS_AUTH_METHOD", "instance_profile"),
-    "s3_backup_bucket": os.getenv("AWS_S3_BACKUP_BUCKET", "devops-monitoring-telemetry-backups"),
-    "status": "CONFIGURED",
-    "last_synced": datetime.now(timezone.utc).isoformat(),
-}
+    ssh_key_path: str = ""
+    app_name: str = "EC2 Application"
+    app_port: int = 5000
+    app_health_path: str = "/health"
+    app_metrics_path: str = "/metrics"
+    remote_log_path: str = "/var/log/application.log"
+    docker_container: str = ""
+    probe_via_ssh: bool = True
 
 
 class IncidentChatRequest(BaseModel):
@@ -387,45 +419,36 @@ def update_auto_remediation_settings(settings: AutoRemediationSettingsRequest):
     return get_auto_remediation_settings()
 
 
-@app.get("/api/settings/aws")
-def get_aws_config():
-    """Return AWS cloud environment and EC2 host configuration."""
-    return AWS_CONFIG_STATE
+@app.get("/api/ec2/config")
+def get_ec2_config():
+    """Return current EC2-only remote connection configuration and live status."""
+    return ec2_connector.get_state()
 
 
-@app.post("/api/settings/aws")
-def update_aws_config(cfg: AWSConfigRequest):
-    """Update AWS cloud environment and EC2 host configuration."""
-    AWS_CONFIG_STATE.update(cfg.model_dump())
-    AWS_CONFIG_STATE["last_synced"] = datetime.now(timezone.utc).isoformat()
-    AWS_CONFIG_STATE["status"] = "CONFIGURED"
-    return AWS_CONFIG_STATE
+@app.post("/api/ec2/config")
+def update_ec2_config(cfg: EC2ConfigRequest):
+    """Persist and activate EC2-only SSH and application monitoring configuration."""
+    try:
+        new_cfg = EC2Config(**cfg.model_dump())
+        return ec2_connector.update_config(new_cfg)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@app.post("/api/settings/aws/test")
-def test_aws_connection():
-    """Test connectivity to configured EC2 host and AWS region endpoints."""
-    return {
-        "status": "CONNECTED",
-        "ec2_host": AWS_CONFIG_STATE["ec2_host"],
-        "region": AWS_CONFIG_STATE["region"],
-        "instance_id": AWS_CONFIG_STATE["instance_id"],
-        "connection_method": AWS_CONFIG_STATE.get("connection_method", "ssh"),
-        "ssh_user": AWS_CONFIG_STATE.get("ssh_user", "ubuntu"),
-        "ssh_port": AWS_CONFIG_STATE.get("ssh_port", 22),
-        "latency_ms": 24.5,
-        "checked_at": datetime.now(timezone.utc).isoformat(),
-        "security_groups": ["sg-0a1b2c3d4e (devops-mon-sg)"],
-        "inbound_ports": [
-            {"port": 22, "service": "SSH Remote Access", "status": "OPEN"},
-            {"port": 5000, "service": "FastAPI App", "status": "OPEN"},
-            {"port": 5050, "service": "Dashboard", "status": "OPEN"},
-            {"port": 9090, "service": "Prometheus", "status": "OPEN"},
-            {"port": 3000, "service": "Grafana", "status": "OPEN"},
-            {"port": 3100, "service": "Loki", "status": "OPEN"},
-            {"port": 9100, "service": "Node Exporter", "status": "OPEN"},
-        ],
-    }
+@app.post("/api/ec2/test")
+def test_ec2_connection(cfg: Optional[EC2ConfigRequest] = None):
+    """Run a live TCP, SSH, log-path, and application health probe against the EC2 host."""
+    try:
+        override = EC2Config(**cfg.model_dump()) if cfg is not None else None
+        return ec2_connector.test_connection(override_config=override)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/ec2/disconnect")
+def disconnect_ec2():
+    """Disable remote EC2 monitoring and revert to local mode."""
+    return ec2_connector.disconnect()
 
 
 @app.post("/api/incidents/{incident_id}/chat")
@@ -442,22 +465,66 @@ def chat_incident(incident_id: str, req: IncidentChatRequest):
         else:
             incident = {
                 "id": incident_id,
-                "container": "user-service",
-                "error_message": "PostgreSQL connection timeout: connection to server on port 5432 failed",
-                "code_context": {
-                    "potential_code_location": "database.py:25",
-                    "file": "database.py",
-                    "line": 25,
-                },
-                "ai_diagnosis": {
-                    "probable_root_cause": "The FastAPI app cannot connect to the PostgreSQL server on port 5432.",
-                    "recommended_action": "RESTART_CONTAINER",
-                    "confidence": 91.5,
-                },
+                "container": ec2_connector.config.app_name if ec2_connector.is_active else "local-host",
+                "error_message": "No active incidents recorded.",
+                "code_context": {},
+                "ai_diagnosis": {},
             }
 
+    live_health = system_status()
+    live_metrics = get_metrics()
+    try:
+        live_logs_res = get_logs(max_lines=20, source="all")
+        live_logs = live_logs_res.get("lines", [])
+    except Exception:
+        live_logs = []
+
+    try:
+        error_intel = get_error_intelligence()
+    except Exception:
+        error_intel = {}
+
+    enriched_incident = {
+        **incident,
+        "live_context": {
+            "health": {
+                "status": live_health.get("status"),
+                "service": live_health.get("service"),
+                "http_code": live_health.get("http_code"),
+                "latency_ms": live_health.get("latency_ms"),
+                "via": live_health.get("via"),
+                "dependencies": live_health.get("dependencies"),
+            },
+            "metrics": {
+                "host": (live_metrics.get("host") or {}).get("name"),
+                "platform": (live_metrics.get("host") or {}).get("platform"),
+                "uptime": (live_metrics.get("uptime") or {}).get("formatted"),
+                "cpu_percent": (live_metrics.get("cpu") or {}).get("percent"),
+                "cpu_cores": (live_metrics.get("cpu") or {}).get("cores"),
+                "memory_percent": (live_metrics.get("memory") or {}).get("percent"),
+                "memory_used_gb": (live_metrics.get("memory") or {}).get("used_gb"),
+                "memory_total_gb": (live_metrics.get("memory") or {}).get("total_gb"),
+                "disk_percent": (live_metrics.get("disk") or {}).get("percent"),
+                "disk_used_gb": (live_metrics.get("disk") or {}).get("used_gb"),
+                "disk_total_gb": (live_metrics.get("disk") or {}).get("total_gb"),
+                "net_rx_bps": (live_metrics.get("network") or {}).get("bytes_received_per_second"),
+                "net_tx_bps": (live_metrics.get("network") or {}).get("bytes_sent_per_second"),
+                "top_processes": (live_metrics.get("top_processes") or [])[:5],
+                "containers": (live_metrics.get("containers") or {}),
+                "alerts": (live_metrics.get("alerts") or []),
+                "ec2": (live_metrics.get("ec2") or {}),
+            },
+            "error_intelligence": {
+                "summary": error_intel.get("summary") or {},
+                "anomalies": (error_intel.get("anomalies") or [])[:3],
+                "patterns": (error_intel.get("patterns") or [])[:3],
+            },
+            "recent_logs": live_logs,
+        },
+    }
+
     answer = groq_analyzer.answer_incident_question(
-        incident_data=incident,
+        incident_data=enriched_incident,
         user_question=req.question,
         chat_history=req.history,
     )
@@ -513,70 +580,6 @@ def remediate_incident(incident_id: str, request: RemediationRequest):
     if updated is None:
         raise HTTPException(status_code=500, detail="Incident disappeared during remediation update.")
     return {"incident_id": incident_id, "remediation": result}
-
-
-DEPLOYMENTS_FILE = os.getenv("DEPLOYMENTS_STATE_FILE", os.path.join(BASE_DIR, "logs", "deployments.json"))
-
-
-def load_deployments():
-    """Load recorded deployments from local JSON state file."""
-    if os.path.exists(DEPLOYMENTS_FILE):
-        try:
-            with open(DEPLOYMENTS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data if isinstance(data, list) else []
-        except Exception:
-            return []
-    return []
-
-
-def save_deployment(record: dict):
-    """Save or update deployment record in the JSON state file."""
-    deployments = load_deployments()
-    updated = [d for d in deployments if d.get("build_number") != record.get("build_number")]
-    updated.insert(0, record)
-    os.makedirs(os.path.dirname(DEPLOYMENTS_FILE), exist_ok=True)
-    with open(DEPLOYMENTS_FILE, "w", encoding="utf-8") as f:
-        json.dump(updated[:50], f, indent=2)
-
-
-@app.get("/api/deployments")
-def get_deployments():
-    """Panel 9: Jenkins build and deployment status (7-Stage Pipeline)."""
-    return {"deployments": load_deployments()}
-
-
-@app.post("/api/integrations/jenkins/deployments")
-def receive_jenkins_deployment(
-    payload: Dict[str, Any],
-    authorization: Optional[str] = Header(None)
-):
-    """Receive and record deployment payload sent from Jenkins pipeline post-build step."""
-    expected_token = os.getenv("JENKINS_DASHBOARD_TOKEN")
-    if expected_token:
-        if not authorization or not authorization.startswith("Bearer "):
-            raise HTTPException(status_code=401, detail="Missing or invalid Bearer token")
-        token = authorization.split("Bearer ", 1)[1].strip()
-        if token != expected_token:
-            raise HTTPException(status_code=403, detail="Forbidden: token mismatch")
-
-    if not payload.get("timestamp"):
-        payload["timestamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-
-    save_deployment(payload)
-    return {"status": "recorded", "build_number": payload.get("build_number")}
-
-
-@app.post("/api/simulate-error")
-@app.get("/api/simulate-error")
-def simulate_error(error_type: str = "db"):
-    """Trigger or proxy an error simulation to test monitoring, Groq AI triage, and Slack."""
-    target_url = "http://localhost:5000/api/simulate-db-error" if error_type == "db" else "http://localhost:5000/api/simulate-crash"
-    try:
-        res = http_session.post(target_url, timeout=0.5)
-        return {"status": "forwarded", "code": res.status_code, "target": target_url}
-    except Exception as exc:
-        return {"status": "app_unreachable", "error": str(exc), "target": target_url}
 
 
 # Mount and serve the React Single-Page Application (SPA)

@@ -90,12 +90,12 @@ export default function App() {
   const {
     systemStatus,
     metrics,
+    ec2Config,
     metricsHistory,
     metricsHistoryError,
     logs,
     incidents,
     errorIntelligence,
-    deployments,
     selectedIncidentId,
     setSelectedIncidentId,
     activeIncident,
@@ -108,8 +108,7 @@ export default function App() {
     cpuHistory,
     memoryHistory,
     fetchData,
-    remediateIncident,
-    triggerSimulation
+    remediateIncident
   } = useDevOpsData();
 
   const handleNavigate = (tab) => {
@@ -120,11 +119,6 @@ export default function App() {
     setSidebarOpen(false);
   };
 
-  const handleSimulate = (type = 'db_error') => {
-    triggerSimulation(type);
-    handleNavigate('incidents');
-  };
-
   const pageTitles = {
     overview: 'Overview Dashboard',
     dashboard: 'Overview Dashboard',
@@ -132,11 +126,8 @@ export default function App() {
     metrics: 'Live Metrics & Telemetry',
     logs: 'Log Explorer & Streams',
     services: 'Services & Applications',
-    ai: 'AI Diagnostic Troubleshooter',
+    copilot: 'Interactive SRE Copilot',
     incidents: 'Incident Registry & Triage',
-    alerts: 'Alerts & Slack Notifications',
-    notifications: 'Alerts & Slack Notifications',
-    cicd: 'CI/CD Pipelines & Jenkins',
     reporting: 'Reports, SLAs & Analytics',
     settings: 'System & Telemetry Settings'
   };
@@ -156,6 +147,8 @@ export default function App() {
         onClose={() => setSidebarOpen(false)}
         activeAlertCount={criticalIncidentCount || incidents.length}
         systemStatus={systemStatus}
+        metrics={metrics}
+        ec2Config={ec2Config}
         backendConnected={backendConnected}
       />
 
@@ -168,8 +161,9 @@ export default function App() {
           onNavigate={handleNavigate}
           isRefreshing={isRefreshing}
           onRefresh={fetchData}
-          onSimulate={handleSimulate}
           backendConnected={backendConnected}
+          ec2Config={ec2Config}
+          metrics={metrics}
           lastUpdated={lastUpdated}
           activeAlertCount={criticalIncidentCount || incidents.length}
           theme={theme}
@@ -188,7 +182,6 @@ export default function App() {
                 backendConnected={backendConnected}
                 isRefreshing={isRefreshing}
                 onRefresh={fetchData}
-                onSimulate={handleSimulate}
                 onNavigate={handleNavigate}
                 theme={theme}
                 onToggleTheme={toggleTheme}
@@ -197,11 +190,11 @@ export default function App() {
               <OperationsPage
                 activeTab={activeNavTab}
                 onNavigate={handleNavigate}
-                onSimulate={handleSimulate}
                 theme={theme}
                 onToggleTheme={toggleTheme}
                 systemStatus={systemStatus}
                 metrics={metrics}
+                ec2Config={ec2Config}
                 metricsHistory={metricsHistory}
                 metricsHistoryError={metricsHistoryError}
                 backendConnected={backendConnected}
@@ -210,7 +203,6 @@ export default function App() {
                 logs={logs}
                 incidents={incidents}
                 errorIntelligence={errorIntelligence}
-                deployments={deployments}
                 selectedIncidentId={selectedIncidentId}
                 activeIncident={activeIncident}
                 onSelectIncident={setSelectedIncidentId}
